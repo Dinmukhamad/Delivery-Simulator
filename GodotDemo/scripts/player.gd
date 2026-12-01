@@ -28,6 +28,10 @@ var _left_leg: Node3D
 var _right_leg: Node3D
 var _left_arm: Node3D
 var _right_arm: Node3D
+var _left_knee: Node3D
+var _right_knee: Node3D
+var _left_elbow: Node3D
+var _right_elbow: Node3D
 var _parcel: Node3D
 var _camera_pivot: Node3D
 var _camera_arm: SpringArm3D
@@ -430,19 +434,23 @@ func _build_courier() -> void :
 	var box_ink: = _material(Color("#705544"))
 
 
-	_box(_visual, "Jacket", Vector3(0.66, 0.58, 0.43), Vector3(0.0, 1.25, 0.0), jacket, 0.11)
-	_box(_visual, "JacketHem", Vector3(0.63, 0.09, 0.4), Vector3(0.0, 0.985, 0.0), jacket_dark, 0.035)
-	_box(_visual, "JacketZip", Vector3(0.021, 0.46, 0.014), Vector3(0.0, 1.25, -0.222), shoes)
-	_box(_visual, "ZipPull", Vector3(0.035, 0.05, 0.017), Vector3(0.0, 1.45, -0.23), tape)
-	_box(_visual, "CourierBadge", Vector3(0.14, 0.08, 0.018), Vector3(-0.145, 1.4, -0.219), tape, 0.014)
-	_box(_visual, "BadgeParcel", Vector3(0.043, 0.037, 0.008), Vector3(-0.176, 1.4, -0.234), jacket_dark, 0.006)
-	_box(_visual, "BadgeLine", Vector3(0.048, 0.009, 0.007), Vector3(-0.116, 1.408, -0.234), jacket_dark)
+	# Корпус: сужается к талии, округлые плечи и воротник вместо прямоугольной коробки.
+	_box(_visual, "Jacket", Vector3(0.5, 0.56, 0.34), Vector3(0.0, 1.235, 0.0), jacket, 0.15)
+	_ellipsoid(_visual, "JacketChest", Vector3(0.54, 0.3, 0.37), Vector3(0.0, 1.39, 0.0), jacket)
+	_box(_visual, "JacketHem", Vector3(0.48, 0.08, 0.33), Vector3(0.0, 0.985, 0.0), jacket_dark, 0.04)
+	_ellipsoid(_visual, "Collar", Vector3(0.3, 0.085, 0.27), Vector3(0.0, 1.535, 0.0), jacket_dark)
+	_box(_visual, "JacketZip", Vector3(0.02, 0.44, 0.014), Vector3(0.0, 1.25, -0.185), shoes)
+	_box(_visual, "ZipPull", Vector3(0.035, 0.05, 0.017), Vector3(0.0, 1.45, -0.21), tape)
+	_box(_visual, "CourierBadge", Vector3(0.13, 0.075, 0.018), Vector3(-0.12, 1.41, -0.19), tape, 0.014)
+	_box(_visual, "BadgeParcel", Vector3(0.04, 0.035, 0.008), Vector3(-0.15, 1.41, -0.2), jacket_dark, 0.006)
+	_box(_visual, "BadgeLine", Vector3(0.045, 0.009, 0.007), Vector3(-0.095, 1.418, -0.2), jacket_dark)
 	for side in [-1.0, 1.0]:
-		_box(_visual, "ChestPocket", Vector3(0.14, 0.12, 0.025), Vector3(side * 0.145, 1.16, -0.218), jacket_light, 0.021)
-		_box(_visual, "PocketWelt", Vector3(0.115, 0.012, 0.009), Vector3(side * 0.145, 1.205, -0.237), jacket_dark)
-		_backpack_straps.append(_box(_visual, "BackpackFrontStrap", Vector3(0.045, 0.45, 0.022), Vector3(side * 0.24, 1.25, -0.207), bag_color, 0.009))
-		_backpack_straps.append(_box(_visual, "BackpackShoulderStrap", Vector3(0.047, 0.036, 0.36), Vector3(side * 0.24, 1.53, 0.025), bag_color, 0.012))
-		_backpack_straps.append(_box(_visual, "StrapBuckle", Vector3(0.052, 0.04, 0.028), Vector3(side * 0.24, 1.195, -0.225), tape, 0.008))
+		_ellipsoid(_visual, "Shoulder", Vector3(0.17, 0.17, 0.25), Vector3(side * 0.25, 1.47, 0.0), jacket)
+		_box(_visual, "ChestPocket", Vector3(0.13, 0.11, 0.024), Vector3(side * 0.125, 1.15, -0.172), jacket_light, 0.02)
+		_box(_visual, "PocketWelt", Vector3(0.11, 0.012, 0.009), Vector3(side * 0.125, 1.195, -0.187), jacket_dark)
+		_backpack_straps.append(_box(_visual, "BackpackFrontStrap", Vector3(0.045, 0.43, 0.022), Vector3(side * 0.19, 1.26, -0.18), bag_color, 0.009))
+		_backpack_straps.append(_box(_visual, "BackpackShoulderStrap", Vector3(0.047, 0.036, 0.36), Vector3(side * 0.19, 1.545, 0.025), bag_color, 0.012))
+		_backpack_straps.append(_box(_visual, "StrapBuckle", Vector3(0.052, 0.04, 0.028), Vector3(side * 0.19, 1.2, -0.195), tape, 0.008))
 
 	_ellipsoid(_visual, "Neck", Vector3(0.18, 0.2, 0.19), Vector3(0.0, 1.57, 0.0), skin)
 	_ellipsoid(_visual, "Head", Vector3(0.4, 0.43, 0.365), Vector3(0.0, 1.765, -0.006), skin)
@@ -465,24 +473,38 @@ func _build_courier() -> void :
 
 	_build_backpack_variants(_visual, Vector3(0.0, 1.26, 0.31), Vector3.ONE, bag_color, bag_trim, tape, shoes)
 
-	_box(_visual, "TrouserHips", Vector3(0.52, 0.15, 0.33), Vector3(0.0, 0.935, 0.0), pants, 0.045)
-	_left_leg = _limb(_visual, "LeftLeg", Vector3(-0.16, 0.94, 0.0))
-	_right_leg = _limb(_visual, "RightLeg", Vector3(0.16, 0.94, 0.0))
+	# Ноги из бедра и голени с коленом, кроссовки с округлым носком.
+	_box(_visual, "TrouserHips", Vector3(0.44, 0.18, 0.29), Vector3(0.0, 0.93, 0.0), pants, 0.075)
+	_left_leg = _limb(_visual, "LeftLeg", Vector3(-0.115, 0.92, 0.0))
+	_right_leg = _limb(_visual, "RightLeg", Vector3(0.115, 0.92, 0.0))
+	_left_knee = _limb(_left_leg, "LeftKnee", Vector3(0.0, -0.4, 0.0))
+	_right_knee = _limb(_right_leg, "RightKnee", Vector3(0.0, -0.4, 0.0))
 	for leg in [_left_leg, _right_leg]:
-		_box(leg, "Trousers", Vector3(0.23, 0.68, 0.255), Vector3(0.0, -0.36, 0.0), pants, 0.09)
-		_box(leg, "TrouserCuff", Vector3(0.2, 0.075, 0.22), Vector3(0.0, -0.697, 0.0), pants, 0.025)
-		_box(leg, "Shoe", Vector3(0.265, 0.17, 0.4), Vector3(0.0, -0.79, -0.065), shoes, 0.065)
-		_box(leg, "ShoeSole", Vector3(0.27, 0.045, 0.405), Vector3(0.0, -0.869, -0.065), pants, 0.018)
-		_box(leg, "ShoeTongue", Vector3(0.12, 0.018, 0.15), Vector3(0.0, -0.705, -0.088), tape, 0.008)
+		_capsule(leg, "Trousers", Vector3(0.21, 0.46, 0.22), Vector3(0.0, -0.19, 0.0), pants)
+	for knee in [_left_knee, _right_knee]:
+		_capsule(knee, "Shin", Vector3(0.175, 0.44, 0.185), Vector3(0.0, -0.18, 0.0), pants)
+		_box(knee, "TrouserCuff", Vector3(0.19, 0.055, 0.2), Vector3(0.0, -0.33, 0.0), pants, 0.024)
+		_box(knee, "Shoe", Vector3(0.2, 0.13, 0.3), Vector3(0.0, -0.405, -0.035), shoes, 0.06)
+		_ellipsoid(knee, "ShoeToe", Vector3(0.195, 0.115, 0.17), Vector3(0.0, -0.418, -0.165), shoes)
+		_box(knee, "ShoeSole", Vector3(0.21, 0.035, 0.36), Vector3(0.0, -0.46, -0.07), pants, 0.016)
+		_box(knee, "ShoeTongue", Vector3(0.1, 0.018, 0.12), Vector3(0.0, -0.338, -0.07), tape, 0.008)
 		for lace in range(3):
-			_box(leg, "ShoeLace", Vector3(0.135, 0.014, 0.016), Vector3(0.0, -0.696, -0.135 + lace * 0.04), jacket_dark)
+			_box(knee, "ShoeLace", Vector3(0.11, 0.013, 0.015), Vector3(0.0, -0.345 - lace * 0.012, -0.11 - lace * 0.035), jacket_dark)
 
-	_left_arm = _limb(_visual, "LeftArm", Vector3(-0.4, 1.46, 0.0))
-	_right_arm = _limb(_visual, "RightArm", Vector3(0.4, 1.46, 0.0))
+	# Руки из плеча и предплечья с локтем; кисть с большим пальцем.
+	_left_arm = _limb(_visual, "LeftArm", Vector3(-0.32, 1.46, 0.0))
+	_right_arm = _limb(_visual, "RightArm", Vector3(0.32, 1.46, 0.0))
+	_left_elbow = _limb(_left_arm, "LeftElbow", Vector3(0.0, -0.3, 0.0))
+	_right_elbow = _limb(_right_arm, "RightElbow", Vector3(0.0, -0.3, 0.0))
 	for arm in [_left_arm, _right_arm]:
-		_capsule(arm, "Sleeve", Vector3(0.22, 0.5, 0.235), Vector3(0.0, -0.22, 0.0), jacket)
-		_box(arm, "SleeveCuff", Vector3(0.202, 0.06, 0.215), Vector3(0.0, -0.448, 0.0), jacket_dark, 0.027)
-		_ellipsoid(arm, "Hand", Vector3(0.17, 0.17, 0.19), Vector3(0.0, -0.525, 0.0), skin)
+		_capsule(arm, "Sleeve", Vector3(0.18, 0.36, 0.19), Vector3(0.0, -0.14, 0.0), jacket)
+	for elbow_index: int in 2:
+		var elbow: Node3D = [_left_elbow, _right_elbow][elbow_index]
+		var inward: float = 1.0 if elbow_index == 0 else -1.0
+		_capsule(elbow, "Forearm", Vector3(0.155, 0.3, 0.165), Vector3(0.0, -0.12, 0.0), jacket)
+		_box(elbow, "SleeveCuff", Vector3(0.17, 0.05, 0.18), Vector3(0.0, -0.26, 0.0), jacket_dark, 0.022)
+		_ellipsoid(elbow, "Hand", Vector3(0.13, 0.15, 0.14), Vector3(0.0, -0.33, 0.0), skin)
+		_ellipsoid(elbow, "Thumb", Vector3(0.05, 0.075, 0.05), Vector3(inward * 0.05, -0.3, -0.05), skin)
 
 	_parcel = Node3D.new()
 	_parcel.name = "CarriedParcel"
@@ -591,23 +613,37 @@ func _animate_courier(delta: float, running: bool) -> void :
 	var grounded: = _remote_grounded if _is_remote else is_on_floor()
 	var walking: = horizontal_speed > 0.1 and grounded
 	var stride: = 0.0
+	var swing: = 0.0
 	if walking:
 		_gait_phase += delta * (14.0 if running else 10.0)
-		stride = sin(_gait_phase) * (0.75 if running else 0.48)
+		stride = sin(_gait_phase) * (0.7 if running else 0.45)
+		swing = cos(_gait_phase)
 	var blend: = 1.0 - exp(-16.0 * delta)
 	_left_leg.rotation.x = lerpf(_left_leg.rotation.x, stride, blend)
 	_right_leg.rotation.x = lerpf(_right_leg.rotation.x, - stride, blend)
+	# Колено сгибается, когда нога идёт вперёд по воздуху; в покое чуть согнуто.
+	var knee_amount: float = (1.1 if running else 0.75) if walking else 0.0
+	_left_knee.rotation.x = lerpf(_left_knee.rotation.x, -(0.05 + maxf(0.0, swing) * knee_amount), blend)
+	_right_knee.rotation.x = lerpf(_right_knee.rotation.x, -(0.05 + maxf(0.0, -swing) * knee_amount), blend)
 	_visual.position.y = absf(sin(_gait_phase)) * 0.035 if walking else 0.0
+	# Лёгкий наклон корпуса вперёд на бегу.
+	_visual.rotation.x = lerpf(_visual.rotation.x, -0.08 if walking and running else 0.0, blend * 0.5)
 	if is_carrying:
-		_left_arm.rotation.x = lerpf(_left_arm.rotation.x, 0.95, blend)
-		_right_arm.rotation.x = lerpf(_right_arm.rotation.x, 0.95, blend)
-		_left_arm.rotation.z = lerpf(_left_arm.rotation.z, 0.28, blend)
-		_right_arm.rotation.z = lerpf(_right_arm.rotation.z, -0.28, blend)
+		_left_arm.rotation.x = lerpf(_left_arm.rotation.x, 0.6, blend)
+		_right_arm.rotation.x = lerpf(_right_arm.rotation.x, 0.6, blend)
+		_left_arm.rotation.z = lerpf(_left_arm.rotation.z, 0.2, blend)
+		_right_arm.rotation.z = lerpf(_right_arm.rotation.z, -0.2, blend)
+		_left_elbow.rotation.x = lerpf(_left_elbow.rotation.x, 1.0, blend)
+		_right_elbow.rotation.x = lerpf(_right_elbow.rotation.x, 1.0, blend)
 	else:
 		_left_arm.rotation.x = lerpf(_left_arm.rotation.x, - stride * 0.8, blend)
 		_right_arm.rotation.x = lerpf(_right_arm.rotation.x, stride * 0.8, blend)
-		_left_arm.rotation.z = lerpf(_left_arm.rotation.z, 0.08, blend)
-		_right_arm.rotation.z = lerpf(_right_arm.rotation.z, -0.08, blend)
+		_left_arm.rotation.z = lerpf(_left_arm.rotation.z, 0.1, blend)
+		_right_arm.rotation.z = lerpf(_right_arm.rotation.z, -0.1, blend)
+		# Локти слегка согнуты и сгибаются сильнее, когда рука уходит вперёд.
+		var elbow_base: float = 0.35 if running else 0.18
+		_left_elbow.rotation.x = lerpf(_left_elbow.rotation.x, elbow_base + maxf(0.0, -stride) * 0.6, blend)
+		_right_elbow.rotation.x = lerpf(_right_elbow.rotation.x, elbow_base + maxf(0.0, stride) * 0.6, blend)
 
 
 func _material(color: Color) -> StandardMaterial3D:

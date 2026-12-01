@@ -163,7 +163,7 @@ func _check_map(app, bounds: Rect2) -> bool:
 	if app.hud._full_map._view_bounds() != bounds or app.hud._full_map.layout.get("buildings", []).size() < 80:
 		_fail("M map omits expanded districts or building footprints.")
 		return false
-	if app.hud._mini_map._view_bounds().size != Vector2(128.0, 128.0):
+	if app.hud._mini_map._view_bounds().size != Vector2.ONE * app.hud._mini_map.MINI_SPAN:
 		_fail("Minimap has lost its readable neighborhood scale.")
 		return false
 	var map_area: Rect2 = app.hud._full_map._map_rect()

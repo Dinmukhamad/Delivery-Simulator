@@ -648,13 +648,13 @@ func _update_hud() -> void :
 		"team": _network_team, "handoffs": handoffs,
 		"district_event": _district_event_view(), "order_event": _order_event_view(),
 		"handoff_candidates": _handoff_candidates(),
-		"navigation": route_data, "player_yaw": float(pose.get("yaw", 0.0)),
+		"navigation": route_data, "player_yaw": float(pose.get("yaw", 0.0)), "map_heading": _camera_heading(),
 		"money": int(profile["money"]), "xp": int(profile["xp"]), "level": int(profile["level"]), 
 		"rank": str(profile["rank"]), "shift_remaining": shift_remaining, 
 		"order_title": order_title, "order_status": status, "target_name": target_name, 
 		"distance": distance, "interaction": interaction, "deliveries": int(shift_stats["deliveries"]), 
 		"carrying": player.is_carrying, "player_position": player.global_position, 
-		"target_position": _guidance_target(), "has_target": not active_order.is_empty(), 
+		"target_position": _guidance_target(), "has_target": not active_order.is_empty(), "target_fuzzy": _expansion_hidden(), 
 		"other_players": _other_player_map_positions(), 
 		"active_vehicle": _active_vehicle_name(),
 		"vehicle_health": int(player.riding_vehicle.combat_health) if player.is_riding() else AircraftCombatRules.MAX_HEALTH,
@@ -2254,3 +2254,13 @@ func _expansion_hud() -> Dictionary:
 	var rating: float = ShiftDirector.Progression.average_rating(director.rating_history)
 	var line: String = "Серия %d · рейтинг %.1f★" % [int(director.streak), rating]
 	return {"line": line, "contracts": director.contracts_lines()}
+
+
+## Куда смотрит камера (для мини-карты «по направлению»): тот же угол, что yaw курьера.
+func _camera_heading() -> float:
+	if player == null or not is_instance_valid(player.camera):
+		return 0.0
+	var forward: Vector3 = -player.camera.global_transform.basis.z
+	if Vector2(forward.x, forward.z).length() < 0.001:
+		return 0.0
+	return atan2(-forward.x, -forward.z)

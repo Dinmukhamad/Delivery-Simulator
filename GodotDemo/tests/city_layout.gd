@@ -175,8 +175,8 @@ func test_map_projection() -> void:
 	for position: Vector3 in [Vector3(-245, 0, -245), Vector3(245, 0, -245), Vector3(-245, 0, 245), Vector3(245, 0, 245), Vector3.ZERO]:
 		hud._mini_map.update_positions(position, Vector3.ZERO, false)
 		var visible: Rect2 = hud._mini_map._view_bounds()
-		check(visible.size == Vector2(128.0, 128.0), "Minimap keeps a readable neighborhood scale instead of shrinking the enlarged city")
-		check(bounds.encloses(visible) and visible.has_point(Vector2(position.x, position.z)), "Minimap keeps the player and visible streets inside the city at every edge")
+		check(visible.size == Vector2.ONE * hud._mini_map.MINI_SPAN, "Minimap keeps a fixed neighbourhood scale instead of shrinking the enlarged city")
+		check(visible.get_center().is_equal_approx(Vector2(position.x, position.z)), "Heading-up minimap keeps the courier centred at every edge")
 		var player_point: Vector2 = hud._mini_map._point(position)
 		check(hud._mini_map._map_rect().has_point(player_point), "Player marker stays inside the minimap viewport at the city edge")
 	for district: Dictionary in layout.get("districts", []):

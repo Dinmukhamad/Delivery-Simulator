@@ -354,6 +354,10 @@ func _apply_vehicle_paint() -> void:
 
 
 func _register_paint_materials(body: StandardMaterial3D, trim: StandardMaterial3D) -> void:
+	# Глянцевая краска: заметные блики вместо матового пластика.
+	body.roughness = 0.34
+	body.metallic = 0.12
+	trim.roughness = 0.5
 	_paint_materials = [body, trim]
 	_factory_paint_colors = [body.albedo_color, trim.albedo_color]
 	_paint_key = ""
@@ -526,7 +530,7 @@ func _build_car() -> void :
 	var dark: = _material(Color("#283541"))
 	var rubber: = _material(Color("#1e2631"))
 	var metal: = _material(Color("#b7c6cf"), 0.55, 0.36)
-	var glass: = _material(Color("#3c6277"), 0.25, 0.2)
+	var glass: = _material(Color("#2a4658"), 0.55, 0.06)
 	_box(_visual, "Body", Vector3(1.77, 0.59, 3.8), Vector3(0, 0.59, 0), paint, 0.2)
 	_box(_visual, "Sill", Vector3(1.82, 0.13, 2.46), Vector3(0, 0.36, 0.12), paint_dark, 0.045)
 	_box(_visual, "Bonnet", Vector3(1.67, 0.16, 1.16), Vector3(0, 0.89, -1.29), paint, 0.07)
@@ -561,6 +565,8 @@ func _build_car() -> void :
 		_box(_visual, "RearReverseLamp", Vector3(0.14, 0.065, 0.062), Vector3(side * 0.59, 0.66, 1.913), cream, 0.016)
 		for z_offset in [-1.2, 1.23]:
 			_box(_visual, "WheelArchTrim", Vector3(0.1, 0.25, 0.83), Vector3(side * 0.882, 0.62, z_offset), paint_dark, 0.075)
+			# Округлая накладка крыла над колесом — силуэт мягче.
+			_ellipsoid(_visual, "FenderFlare", Vector3(0.2, 0.24, 1.0), Vector3(side * 0.85, 0.86, z_offset), paint)
 			var wheel_parent: Node3D = _visual
 			var wheel_position: = Vector3(side * 0.86, 0.36, z_offset)
 			if z_offset < 0.0:
@@ -749,7 +755,7 @@ func _lamp(color: Color) -> StandardMaterial3D:
 	var material: = _material(color, 0.0, 0.45)
 	material.emission_enabled = true
 	material.emission = color
-	material.emission_energy_multiplier = 0.12
+	material.emission_energy_multiplier = 0.9
 	return material
 
 func _build_bicycle() -> void :
@@ -978,7 +984,7 @@ func _animate(delta: float) -> void :
 	if not _remote and controls_enabled and occupied:
 		braking = braking or (speed > 0.1 and Input.is_action_pressed("move_back")) or (str(definition.get("id", "")) == "car" and Input.is_action_pressed("jump"))
 	for lamp: StandardMaterial3D in _brake_lights:
-		lamp.emission_energy_multiplier = 0.5 if braking else 0.12
+		lamp.emission_energy_multiplier = 2.2 if braking else 0.45
 	_last_visual_speed = speed
 	if is_airplane():
 		_animate_airplane(delta)

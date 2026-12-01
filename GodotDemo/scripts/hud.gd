@@ -375,7 +375,11 @@ class MapView extends Control:
 	var player_position: Vector3 = Vector3.ZERO
 	var target_position: Vector3 = Vector3.ZERO
 	var has_target: bool = false
+	## Цель известна только примерно (адрес по подсказке): рисуем зону «?», а не точку.
+	var target_fuzzy: bool = false
 	var large: bool = false
+	## Мини-карта поворачивается вслед за курьером, как навигатор. Большая карта всегда «север сверху».
+	var rotate_with_player: bool = true
 	var other_players: Array = []
 	var layout: Dictionary = {}
 	var route_points: Array[Vector3] = []
@@ -384,8 +388,18 @@ class MapView extends Control:
 	var walk_last: bool = false
 	var target_picked: bool = false
 	var district_event: Dictionary = {}
-	const MINI_SPAN: float = 128.0
+	var _display_yaw: float = 0.0
+	var _placed_labels: Array[Rect2] = []
+	const MINI_SPAN: float = 200.0
+	const FUZZY_RADIUS: float = 45.0
 	const PLAYER_COLORS: Array[Color] = [Color("e88062"), Color("658ed1"), Color("ae78b3"), Color("82a962")]
+	const INK: Color = Color("243b3a")
+	const PAPER: Color = Color("fffaf0")
+	const PICKUP_COLOR: Color = Color("e0a93e")
+	const DELIVERY_COLOR: Color = Color("247b72")
+	const GARAGE_COLOR: Color = Color("3f6b8a")
+	const ROUTE_COLOR: Color = Color("1f8f84")
+	const WALK_COLOR: Color = Color("dca438")
 
 	func _init() -> void:
 		clip_contents = true
@@ -394,10 +408,11 @@ class MapView extends Control:
 		layout = value.duplicate(true)
 		queue_redraw()
 
-	func update_positions(player: Vector3, target: Vector3, target_visible: bool = true) -> void:
+	func update_positions(player: Vector3, target: Vector3, target_visible: bool = true, fuzzy: bool = false) -> void:
 		player_position = player
 		target_position = target
 		has_target = target_visible
+		target_fuzzy = fuzzy and target_visible
 		queue_redraw()
 
 	func update_navigation(value: Dictionary, yaw: float, picked: bool, vehicle_type: String = "walking") -> void:
@@ -410,6 +425,11 @@ class MapView extends Control:
 		target_picked = picked
 		queue_redraw()
 
+	## Направление взгляда камеры: «верх» повёрнутой мини-карты. Плавно, без рывков.
+	func update_heading(heading: float) -> void:
+		_display_yaw = lerp_angle(_display_yaw, heading, 0.25)
+		queue_redraw()
+
 	func update_other_players(players: Array) -> void:
 		other_players = players.duplicate(true)
 		queue_redraw()
@@ -418,39 +438,43 @@ class MapView extends Control:
 		district_event = value.duplicate(true)
 		queue_redraw()
 
-	func _draw_event_district() -> void:
-		if String(district_event.get("phase", "")) != "active":
-			return
-		var active_id: String = String(district_event.get("district_id", ""))
-		for entry: Dictionary in layout.get("districts", []):
-			if String(entry.get("id", "")) != active_id:
-				continue
-			var box: Rect2 = _rect(entry.get("rect", Rect2()))
-			if not box.has_area():
-				continue
-			# Highlight the district under route, markers and labels, never cover navigation.
-			draw_rect(box, Color(1.0, 0.59, 0.19, 0.10))
-			draw_rect(box.grow(-1.0), Color("c16d2a"), false, 3.0 if large else 1.5)
-			if not large:
-				draw_circle(box.position + Vector2(6.0, 6.0), 4.0, Color("c16d2a"))
+	# --- Проекция ------------------------------------------------------------
+
+	func _rotating() -> bool:
+		return not large and rotate_with_player
+
+	func _angle() -> float:
+		return _display_yaw if _rotating() else 0.0
 
 	func _world_bounds() -> Rect2:
 		return layout.get("bounds", Rect2(-258.0, -258.0, 516.0, 516.0))
 
+	## Видимая область карты в метрах. Мини-карта держит курьера в центре.
 	func _view_bounds() -> Rect2:
 		var bounds: Rect2 = _world_bounds()
 		if large:
 			return bounds
-		var span: Vector2 = Vector2(minf(MINI_SPAN, bounds.size.x), minf(MINI_SPAN, bounds.size.y))
+		var span: Vector2 = Vector2.ONE * MINI_SPAN
 		var origin: Vector2 = Vector2(player_position.x, player_position.z) - span * 0.5
-		origin = origin.clamp(bounds.position, bounds.end - span)
+		if not _rotating():
+			span = Vector2(minf(MINI_SPAN, bounds.size.x), minf(MINI_SPAN, bounds.size.y))
+			origin = (Vector2(player_position.x, player_position.z) - span * 0.5).clamp(bounds.position, bounds.end - span)
 		return Rect2(origin, span)
 
+	## С поворотом в квадрат попадают углы за пределами view — рисуем с запасом.
+	func _cull_bounds() -> Rect2:
+		var view: Rect2 = _view_bounds()
+		return view.grow(view.size.x * 0.21) if _rotating() else view
+
 	func _map_rect() -> Rect2:
-		var padding: float = 20.0 if large else 9.0
+		var padding: float = 20.0 if large else 7.0
 		var side: float = maxf(1.0, minf(size.x, size.y) - padding * 2.0)
 		return Rect2((size - Vector2.ONE * side) * 0.5, Vector2.ONE * side)
 
+	func _pixels_per_meter() -> float:
+		return _map_rect().size.x / _view_bounds().size.x
+
+	## Точка в «мировом» слое карты (до поворота).
 	func _point(position: Vector3) -> Vector2:
 		var bounds: Rect2 = _view_bounds()
 		var uv: Vector2 = (Vector2(position.x, position.z) - bounds.position) / bounds.size
@@ -458,8 +482,16 @@ class MapView extends Control:
 		# Keep the projection unbounded: clamping every route vertex would create false edge routes.
 		return area.position + area.size * uv
 
+	## Точка на экране (после поворота мини-карты).
+	func _screen(position: Vector3) -> Vector2:
+		var point: Vector2 = _point(position)
+		if not _rotating():
+			return point
+		var center: Vector2 = _map_rect().get_center()
+		return center + (point - center).rotated(_angle())
+
 	func _rect(rect: Rect2) -> Rect2:
-		var visible: Rect2 = rect.intersection(_view_bounds())
+		var visible: Rect2 = rect.intersection(_cull_bounds())
 		if not visible.has_area():
 			return Rect2()
 		var a: Vector2 = _point(Vector3(visible.position.x, 0.0, visible.position.y))
@@ -467,23 +499,142 @@ class MapView extends Control:
 		return Rect2(a, b - a)
 
 	func _visible(position: Vector3) -> bool:
-		return _view_bounds().has_point(Vector2(position.x, position.z))
+		return _map_rect().grow(2.0).has_point(_screen(position))
 
 	func _paint_rect(rect: Rect2, color: Color) -> void:
 		var box: Rect2 = _rect(rect)
 		if box.has_area():
 			draw_rect(box, color)
 
-	func _caption(point: Vector2, value: String, color: Color) -> void:
-		var location: Vector2 = Vector2(clampf(point.x + 9.0, 8.0, maxf(8.0, size.x - 128.0)), clampf(point.y - 6.0, 18.0, size.y - 6.0))
-		draw_string(ThemeDB.fallback_font, location, value, HORIZONTAL_ALIGNMENT_LEFT, 126.0, 12, color)
+	func _world_transform(enabled: bool) -> void:
+		if enabled and _rotating():
+			var center: Vector2 = _map_rect().get_center()
+			draw_set_transform(center - center.rotated(_angle()), _angle(), Vector2.ONE)
+		else:
+			draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
-	func _arrow(a: Vector2, b: Vector2, color: Color) -> void:
-		var direction: Vector2 = (b - a).normalized()
-		var tip: Vector2 = a.lerp(b, 0.6)
-		var length: float = 6.0 if large else 4.0
-		draw_line(tip, tip - direction.rotated(0.55) * length, color, 2.0, true)
-		draw_line(tip, tip - direction.rotated(-0.55) * length, color, 2.0, true)
+	# --- Подписи без наложений ------------------------------------------------
+
+	func _text_size(value: String, font_size: int) -> Vector2:
+		return ThemeDB.fallback_font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size)
+
+	## Подпись в «таблетке»; пробует справа, слева, сверху и снизу и берёт место без пересечений.
+	func _caption(point: Vector2, value: String, color: Color, font_size: int = 12) -> void:
+		var text_size: Vector2 = _text_size(value, font_size)
+		var box_size: Vector2 = text_size + Vector2(10.0, 4.0)
+		var area: Rect2 = _map_rect()
+		var candidates: Array[Vector2] = [
+			point + Vector2(11.0, -box_size.y * 0.5),
+			point + Vector2(-11.0 - box_size.x, -box_size.y * 0.5),
+			point + Vector2(-box_size.x * 0.5, -14.0 - box_size.y),
+			point + Vector2(-box_size.x * 0.5, 12.0),
+		]
+		var chosen: Rect2 = Rect2(candidates[0], box_size)
+		for candidate: Vector2 in candidates:
+			var box: Rect2 = Rect2(candidate.clamp(area.position, area.end - box_size), box_size)
+			var free: bool = true
+			for placed: Rect2 in _placed_labels:
+				if placed.intersects(box):
+					free = false
+					break
+			if free:
+				chosen = box
+				break
+		_placed_labels.append(chosen)
+		draw_rect(chosen, Color(PAPER, 0.92))
+		draw_rect(chosen, Color(color, 0.35), false, 1.0)
+		draw_string(ThemeDB.fallback_font, chosen.position + Vector2(5.0, 2.0 + text_size.y * 0.78), value, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size, color)
+
+	func _wrap(value: String, width: float, font_size: int) -> Array[String]:
+		var lines: Array[String] = []
+		var current: String = ""
+		for word: String in value.split(" ", false):
+			var attempt: String = word if current.is_empty() else current + " " + word
+			if current.is_empty() or _text_size(attempt, font_size).x <= width:
+				current = attempt
+			else:
+				lines.append(current)
+				current = word
+		if not current.is_empty():
+			lines.append(current)
+		return lines
+
+	func _draw_district_labels() -> void:
+		var font: Font = ThemeDB.fallback_font
+		var font_size: int = 12
+		for entry: Dictionary in layout.get("districts", []):
+			var box: Rect2 = _rect(entry.get("rect", Rect2()))
+			if not box.has_area():
+				continue
+			var width: float = maxf(40.0, box.size.x - 12.0)
+			var lines: Array[String] = _wrap(String(entry.get("name", "")), width, font_size)
+			var text_width: float = 0.0
+			for line: String in lines:
+				text_width = maxf(text_width, _text_size(line, font_size).x)
+			var label_size: Vector2 = Vector2(text_width + 12.0, lines.size() * 14.0 + 6.0)
+			# Подпись района — у верхнего края района, чтобы не закрывать центр и маршруты.
+			var label: Rect2 = Rect2(Vector2(box.get_center().x - label_size.x * 0.5, box.position.y + 6.0), label_size)
+			draw_rect(label, Color(PAPER, 0.88))
+			for index: int in lines.size():
+				var line_width: float = _text_size(lines[index], font_size).x
+				draw_string(font, Vector2(label.get_center().x - line_width * 0.5, label.position.y + 14.0 + index * 14.0), lines[index], HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size, Color("435b57"))
+			_placed_labels.append(label)
+
+	func current_district() -> String:
+		var position: Vector2 = Vector2(player_position.x, player_position.z)
+		for entry: Dictionary in layout.get("districts", []):
+			var rect: Rect2 = entry.get("rect", Rect2())
+			if rect.has_point(position):
+				return String(entry.get("name", "Город"))
+		return "Город"
+
+	# --- Значки -----------------------------------------------------------------
+
+	func _icon_pickup(point: Vector2, scale_value: float) -> void:
+		draw_circle(point, 5.0 * scale_value, PAPER)
+		draw_circle(point, 3.9 * scale_value, PICKUP_COLOR)
+		var box: float = 2.0 * scale_value
+		draw_rect(Rect2(point - Vector2(box, box * 0.8), Vector2(box * 2.0, box * 1.6)), PAPER)
+
+	func _icon_address(point: Vector2, scale_value: float) -> void:
+		var s: float = 3.2 * scale_value
+		var house: PackedVector2Array = PackedVector2Array([point + Vector2(-s, s), point + Vector2(-s, -s * 0.2), point + Vector2(0.0, -s * 1.2), point + Vector2(s, -s * 0.2), point + Vector2(s, s)])
+		draw_colored_polygon(house, Color("8b9c87"))
+		draw_polyline(house + PackedVector2Array([house[0]]), PAPER, 1.0, true)
+
+	func _icon_garage(point: Vector2, scale_value: float) -> void:
+		var s: float = 6.0 * scale_value
+		draw_rect(Rect2(point - Vector2(s, s), Vector2(s, s) * 2.0), PAPER)
+		draw_rect(Rect2(point - Vector2(s, s) * 0.8, Vector2(s, s) * 1.6), GARAGE_COLOR)
+		for row: int in 3:
+			var y: float = point.y - s * 0.25 + row * s * 0.35
+			draw_line(Vector2(point.x - s * 0.5, y), Vector2(point.x + s * 0.5, y), PAPER, 1.0)
+		draw_colored_polygon(PackedVector2Array([point + Vector2(-s * 0.8, -s * 0.45), point + Vector2(0.0, -s * 0.8), point + Vector2(s * 0.8, -s * 0.45)]), PAPER)
+
+	## Метка-«капля»: остриё указывает в точку.
+	func _icon_pin(point: Vector2, color: Color, scale_value: float) -> void:
+		var r: float = 6.5 * scale_value
+		var head: Vector2 = point - Vector2(0.0, r * 1.7)
+		draw_colored_polygon(PackedVector2Array([point, head + Vector2(-r * 0.8, r * 0.55), head + Vector2(r * 0.8, r * 0.55)]), PAPER)
+		draw_circle(head, r + 1.5, PAPER)
+		draw_colored_polygon(PackedVector2Array([point + Vector2(0.0, -2.0), head + Vector2(-r * 0.65, r * 0.5), head + Vector2(r * 0.65, r * 0.5)]), color)
+		draw_circle(head, r, color)
+		draw_circle(head, r * 0.4, PAPER)
+
+	func _draw_fuzzy_target(point: Vector2) -> void:
+		var radius: float = FUZZY_RADIUS * _pixels_per_meter()
+		draw_circle(point, radius, Color(DELIVERY_COLOR, 0.16))
+		var segments: int = 28
+		for index: int in segments:
+			if index % 2 == 1:
+				continue
+			var a: float = TAU * index / segments
+			var b: float = TAU * (index + 1) / segments
+			draw_line(point + Vector2.from_angle(a) * radius, point + Vector2.from_angle(b) * radius, DELIVERY_COLOR, 2.0, true)
+		var font_size: int = 18 if large else 13
+		var mark: Vector2 = _text_size("?", font_size)
+		draw_circle(point, mark.y * 0.65, PAPER)
+		draw_string(ThemeDB.fallback_font, point + Vector2(-mark.x * 0.5, mark.y * 0.32), "?", HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size, DELIVERY_COLOR)
 
 	func _draw_airplane_marker(center: Vector2, yaw: float, radius: float, color: Color) -> void:
 		var forward: Vector2 = Vector2(-sin(yaw), -cos(yaw))
@@ -493,8 +644,25 @@ class MapView extends Control:
 			shape.append(center + (right * point.x + forward * point.y) * radius)
 		draw_colored_polygon(shape, color)
 
+	func _draw_courier_marker(center: Vector2, yaw: float, radius: float, color: Color) -> void:
+		var forward: Vector2 = Vector2(-sin(yaw), -cos(yaw))
+		draw_circle(center, radius * 1.25, PAPER)
+		draw_colored_polygon(PackedVector2Array([center + forward * radius * 1.1, center + forward.rotated(2.5) * radius, center - forward * radius * 0.35, center + forward.rotated(-2.5) * radius]), color)
+
+	# --- Маршрут ----------------------------------------------------------------
+
+	func _arrow(a: Vector2, b: Vector2, color: Color) -> void:
+		var direction: Vector2 = (b - a).normalized()
+		var tip: Vector2 = a.lerp(b, 0.6)
+		var length: float = 6.0 if large else 4.5
+		draw_line(tip, tip - direction.rotated(0.55) * length, color, 2.0, true)
+		draw_line(tip, tip - direction.rotated(-0.55) * length, color, 2.0, true)
+
 	func _clip_segment(a: Vector2, b: Vector2) -> PackedVector2Array:
 		# Liang-Barsky clipping preserves the actual road segment at the local map boundary.
+		if _rotating():
+			# Повёрнутую мини-карту обрезает сам Control (clip_contents).
+			return PackedVector2Array([a, b])
 		var area: Rect2 = _map_rect()
 		var delta: Vector2 = b - a
 		var first: float = 0.0
@@ -513,68 +681,111 @@ class MapView extends Control:
 				return PackedVector2Array()
 		return PackedVector2Array([a + delta * first, a + delta * last])
 
-	func _draw_district_labels() -> void:
-		var font: Font = ThemeDB.fallback_font
+	func _draw_route() -> void:
+		for i: int in range(1, route_points.size()):
+			var segment: PackedVector2Array = _clip_segment(_point(route_points[i - 1]), _point(route_points[i]))
+			if segment.size() != 2:
+				continue
+			var a: Vector2 = segment[0]
+			var b: Vector2 = segment[1]
+			var walking: bool = walk_last and i == route_points.size() - 1
+			var color: Color = WALK_COLOR if walking else ROUTE_COLOR
+			draw_line(a, b, PAPER, 8.0 if large else 7.0, true)
+			if walking:
+				var segments: int = maxi(1, ceili(a.distance_to(b) / 10.0))
+				for dash: int in range(segments):
+					var start: float = float(dash) / segments
+					var end: float = minf(1.0, (float(dash) + 0.6) / segments)
+					draw_line(a.lerp(b, start), a.lerp(b, end), color, 4.5 if large else 4.0, true)
+			else:
+				draw_line(a, b, color, 4.5 if large else 4.0, true)
+			if a.distance_to(b) > 16.0:
+				_arrow(a, b, PAPER)
+
+	func _draw_event_district() -> void:
+		if String(district_event.get("phase", "")) != "active":
+			return
+		var active_id: String = String(district_event.get("district_id", ""))
 		for entry: Dictionary in layout.get("districts", []):
+			if String(entry.get("id", "")) != active_id:
+				continue
 			var box: Rect2 = _rect(entry.get("rect", Rect2()))
 			if not box.has_area():
 				continue
-			var name_value: String = String(entry.get("name", ""))
-			var width: float = maxf(1.0, box.size.x - 8.0)
-			var font_size: int = 11
-			var lines: Array[String] = [name_value]
-			if font.get_string_size(name_value, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x > width:
-				var split: int = name_value.rfind(" ")
-				if split > 0:
-					lines = [name_value.substr(0, split), name_value.substr(split + 1)]
-			var center: Vector2 = box.get_center()
-			var label_height: float = lines.size() * 13.0 + 6.0
-			draw_rect(Rect2(center - Vector2(width * 0.5, label_height * 0.5), Vector2(width, label_height)), Color(1.0, 0.98, 0.94, 0.82))
-			for index: int in lines.size():
-				var text_width: float = minf(width, font.get_string_size(lines[index], HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x)
-				var baseline: Vector2 = center + Vector2(-text_width * 0.5, -label_height * 0.5 + 14.0 + index * 13.0)
-				draw_string(font, baseline, lines[index], HORIZONTAL_ALIGNMENT_LEFT, width, font_size, Color("435b57"))
-
-	func current_district() -> String:
-		var position: Vector2 = Vector2(player_position.x, player_position.z)
-		for entry: Dictionary in layout.get("districts", []):
-			var rect: Rect2 = entry.get("rect", Rect2())
-			if rect.has_point(position):
-				return String(entry.get("name", "Город"))
-		return "Город"
+			# Highlight the district under route, markers and labels, never cover navigation.
+			draw_rect(box, Color(1.0, 0.59, 0.19, 0.10))
+			draw_rect(box.grow(-1.0), Color("c16d2a"), false, 3.0 if large else 1.5)
 
 	func _draw_target() -> void:
-		var target_color: Color = Color("247b72") if target_picked else Color("e8b653")
-		if _visible(target_position):
-			var target: Vector2 = _point(target_position)
-			draw_circle(target, 10.0 if large else 6.0, Color("fffaf0"))
-			draw_circle(target, 7.0 if large else 4.0, target_color)
+		var target_color: Color = DELIVERY_COLOR if target_picked else PICKUP_COLOR
+		var point: Vector2 = _screen(target_position)
+		if target_fuzzy:
+			if _map_rect().grow(FUZZY_RADIUS * _pixels_per_meter()).has_point(point):
+				_draw_fuzzy_target(point)
+				if large:
+					_caption(point + Vector2(FUZZY_RADIUS * _pixels_per_meter(), 0.0), "Где-то здесь", INK)
+				if _visible(target_position):
+					return
+		elif _visible(target_position):
+			_icon_pin(point, target_color, 1.35 if large else 1.1)
 			if large:
-				_caption(target, "Доставка" if target_picked else "Получение", Color("243b3a"))
-		elif not large:
-			# This is only a direction marker; the route itself always follows confirmed navigation points.
-			var area: Rect2 = _map_rect().grow(-8.0)
-			var player_point: Vector2 = _point(player_position)
-			var origin: Vector2 = player_point.clamp(area.position, area.end)
-			var direction: Vector2 = (_point(target_position) - player_point).normalized()
-			var distance_x: float = INF
-			var distance_y: float = INF
-			if direction.x > 0.0001:
-				distance_x = (area.end.x - origin.x) / direction.x
-			elif direction.x < -0.0001:
-				distance_x = (area.position.x - origin.x) / direction.x
-			if direction.y > 0.0001:
-				distance_y = (area.end.y - origin.y) / direction.y
-			elif direction.y < -0.0001:
-				distance_y = (area.position.y - origin.y) / direction.y
-			var reach: float = maxf(0.0, minf(distance_x, distance_y))
-			var edge: Vector2 = origin + direction * reach
-			draw_circle(edge, 7.0, Color("fffaf0"))
-			draw_colored_polygon(PackedVector2Array([edge + direction * 6.0, edge + direction.rotated(2.45) * 5.0, edge + direction.rotated(-2.45) * 5.0]), target_color)
+				_caption(point - Vector2(0.0, 12.0), "Доставка" if target_picked else "Получение", INK)
+			return
+		if large:
+			return
+		# Цель за краем мини-карты: стрелка на границе в её сторону.
+		var area: Rect2 = _map_rect().grow(-10.0)
+		var center: Vector2 = _map_rect().get_center()
+		var direction: Vector2 = (point - center).normalized()
+		if direction == Vector2.ZERO:
+			return
+		var reach: float = INF
+		if absf(direction.x) > 0.0001:
+			reach = minf(reach, ((area.end.x if direction.x > 0.0 else area.position.x) - center.x) / direction.x)
+		if absf(direction.y) > 0.0001:
+			reach = minf(reach, ((area.end.y if direction.y > 0.0 else area.position.y) - center.y) / direction.y)
+		var edge: Vector2 = center + direction * reach
+		draw_circle(edge, 8.0, PAPER)
+		draw_colored_polygon(PackedVector2Array([edge + direction * 7.0, edge + direction.rotated(2.4) * 6.0, edge + direction.rotated(-2.4) * 6.0]), target_color)
+
+	func _draw_compass() -> void:
+		var area: Rect2 = _map_rect()
+		var font: Font = ThemeDB.fallback_font
+		if not _rotating():
+			draw_string(font, area.position + Vector2(area.size.x - 26, 14), "N ↑", HORIZONTAL_ALIGNMENT_LEFT, -1.0, 11 if large else 9, Color("526454"))
+			return
+		# Компас вращается вместе с картой и всегда показывает на север.
+		var center: Vector2 = area.end - Vector2(15.0, area.size.y - 15.0)
+		var north: Vector2 = Vector2(0.0, -1.0).rotated(_angle())
+		draw_circle(center, 11.0, Color(PAPER, 0.95))
+		draw_arc(center, 11.0, 0.0, TAU, 24, Color("a9b2a1"), 1.0, true)
+		draw_colored_polygon(PackedVector2Array([center + north * 9.0, center + north.rotated(2.6) * 5.0, center + north.rotated(-2.6) * 5.0]), Color("c25446"))
+		draw_colored_polygon(PackedVector2Array([center - north * 9.0, center + north.rotated(2.6) * 5.0, center + north.rotated(-2.6) * 5.0]), Color("a9b2a1"))
+		var letter: Vector2 = center + north * 16.0
+		if area.grow(-4.0).has_point(letter):
+			draw_string(font, letter + Vector2(-4.0, 4.0), "N", HORIZONTAL_ALIGNMENT_LEFT, -1.0, 10, Color("c25446"))
+
+	func _draw_scale() -> void:
+		var area: Rect2 = _map_rect()
+		var meters: float = 100.0 if large else 50.0
+		var scale_width: float = meters * _pixels_per_meter()
+		var scale_start: Vector2 = area.position + Vector2(9.0, area.size.y - 9.0)
+		draw_rect(Rect2(scale_start - Vector2(4.0, 16.0), Vector2(scale_width + 8.0, 22.0)), Color(PAPER, 0.9))
+		draw_line(scale_start, scale_start + Vector2(scale_width, 0.0), Color("526454"), 2.0, true)
+		draw_line(scale_start - Vector2(0.0, 3.0), scale_start + Vector2(0.0, 3.0), Color("526454"), 1.0, true)
+		draw_line(scale_start + Vector2(scale_width, -3.0), scale_start + Vector2(scale_width, 3.0), Color("526454"), 1.0, true)
+		draw_string(ThemeDB.fallback_font, scale_start - Vector2(0.0, 5.0), "%d м" % int(meters), HORIZONTAL_ALIGNMENT_LEFT, -1.0, 10, Color("526454"))
+
+	# --- Рисование ----------------------------------------------------------------
 
 	func _draw() -> void:
+		_placed_labels.clear()
+		var area: Rect2 = _map_rect()
 		draw_rect(Rect2(Vector2.ZERO, size), Color("eae9dc"))
-		draw_rect(_map_rect(), Color("b9d1a2"))
+		_world_transform(true)
+		if _rotating():
+			draw_rect(_rect(_cull_bounds()), Color("d9dccb"))
+		_paint_rect(_world_bounds(), Color("b9d1a2"))
 		for district: Dictionary in layout.get("districts", []):
 			var district_color: Color = district.get("color", Color("cbd5bb"))
 			_paint_rect(district.get("rect", Rect2()), district_color.lerp(Color("dfe5d1"), 0.55))
@@ -597,50 +808,33 @@ class MapView extends Control:
 		var fountains: Array = layout.get("fountains", [{"position": Vector3(64.0, 0.0, -65.0), "radius": 5.3}])
 		for fountain: Dictionary in fountains:
 			var position: Vector3 = fountain.get("position", Vector3.ZERO)
-			if _visible(position):
-				var radius: float = float(fountain.get("radius", 5.3)) * _map_rect().size.x / _view_bounds().size.x
-				draw_circle(_point(position), radius, Color("69bdca"))
+			if _cull_bounds().has_point(Vector2(position.x, position.z)):
+				draw_circle(_point(position), float(fountain.get("radius", 5.3)) * _pixels_per_meter(), Color("69bdca"))
 		_draw_event_district()
+		if has_target:
+			_draw_route()
+		_world_transform(false)
+		if not large:
+			# Рамка поверх повёрнутого слоя: ровный край мини-карты.
+			draw_rect(Rect2(Vector2.ZERO, Vector2(size.x, area.position.y)), Color("eae9dc"))
+			draw_rect(Rect2(Vector2(0.0, area.end.y), Vector2(size.x, size.y - area.end.y)), Color("eae9dc"))
+			draw_rect(Rect2(Vector2(0.0, area.position.y), Vector2(area.position.x, area.size.y)), Color("eae9dc"))
+			draw_rect(Rect2(Vector2(area.end.x, area.position.y), Vector2(size.x - area.end.x, area.size.y)), Color("eae9dc"))
 		if large:
 			_draw_district_labels()
-		for pickup: Dictionary in layout.get("pickups", []):
-			var position: Vector3 = pickup["position"]
-			if _visible(position):
-				draw_circle(_point(position), 3.5 if large else 2.2, Color("c9a55b"))
-		if large:
 			for delivery: Dictionary in layout.get("deliveries", []):
-				var position: Vector3 = delivery["position"]
-				if _visible(position):
-					draw_circle(_point(position), 2.3, Color("8b9c87"))
+				if _visible(delivery["position"]):
+					_icon_address(_screen(delivery["position"]), 1.0)
+		for pickup: Dictionary in layout.get("pickups", []):
+			if _visible(pickup["position"]):
+				_icon_pickup(_screen(pickup["position"]), 1.2 if large else 0.85)
 		var garage_position: Vector3 = layout.get("garage", Vector3(-66.0, 0.0, 23.0))
 		if _visible(garage_position):
-			var garage: Vector2 = _point(garage_position)
-			draw_rect(Rect2(garage - Vector2.ONE * 4.0, Vector2.ONE * 8.0), Color("567a83"))
+			_icon_garage(_screen(garage_position), 1.1 if large else 0.8)
 			if large:
-				_caption(garage, "Гараж", Color("243b3a"))
-		if large:
-			_caption(_point(layout.get("depot", Vector3(-23.0, 0.0, 23.0))), "Склад", Color("243b3a"))
+				_caption(_screen(garage_position), "Гараж", GARAGE_COLOR)
 		# No player-to-target straight-line fallback.
 		if has_target:
-			for i: int in range(1, route_points.size()):
-				var segment: PackedVector2Array = _clip_segment(_point(route_points[i - 1]), _point(route_points[i]))
-				if segment.size() != 2:
-					continue
-				var a: Vector2 = segment[0]
-				var b: Vector2 = segment[1]
-				var walking: bool = walk_last and i == route_points.size() - 1
-				var color: Color = Color("dca438") if walking else Color("247b72")
-				draw_line(a, b, Color("fffaf0"), 7.0 if large else 5.0, true)
-				if walking:
-					var segments: int = maxi(1, ceili(a.distance_to(b) / 10.0))
-					for dash: int in range(segments):
-						var start: float = float(dash) / segments
-						var end: float = minf(1.0, (float(dash) + 0.6) / segments)
-						draw_line(a.lerp(b, start), a.lerp(b, end), color, 4.0 if large else 2.5, true)
-				else:
-					draw_line(a, b, color, 4.0 if large else 2.5, true)
-				if a.distance_to(b) > 13.0:
-					_arrow(a, b, color.darkened(0.2))
 			_draw_target()
 		for value: Variant in other_players:
 			if not value is Dictionary:
@@ -650,39 +844,28 @@ class MapView extends Control:
 				continue
 			if not _visible(entry["position"]):
 				continue
-			var peer: Vector2 = _point(entry["position"])
+			var peer: Vector2 = _screen(entry["position"])
 			var color_index: int = posmod(int(entry.get("id", 0)), PLAYER_COLORS.size())
+			var peer_yaw: float = float(entry.get("yaw", 0.0)) - _angle()
 			if String(entry.get("active_vehicle", "walking")) == "airplane":
-				_draw_airplane_marker(peer, float(entry.get("yaw", 0.0)), 7.0 if large else 4.5, Color("fffaf0"))
-				_draw_airplane_marker(peer, float(entry.get("yaw", 0.0)), 5.0 if large else 3.0, PLAYER_COLORS[color_index])
+				_draw_airplane_marker(peer, peer_yaw, 7.0 if large else 5.0, PAPER)
+				_draw_airplane_marker(peer, peer_yaw, 5.0 if large else 3.5, PLAYER_COLORS[color_index])
 			else:
-				draw_circle(peer, 7.0 if large else 4.5, Color("fffaf0"))
-				draw_circle(peer, 5.0 if large else 3.0, PLAYER_COLORS[color_index])
+				_draw_courier_marker(peer, peer_yaw, 5.5 if large else 4.0, PLAYER_COLORS[color_index])
 			if large:
-				_caption(peer, String(entry.get("name", "Курьер")).substr(0, 16), Color("243b3a"))
-		var player: Vector2 = _point(player_position)
+				_caption(peer, String(entry.get("name", "Курьер")).substr(0, 16), INK)
+		var player: Vector2 = _screen(player_position)
+		var own_yaw: float = player_yaw - _angle()
 		if player_vehicle == "airplane":
-			_draw_airplane_marker(player, player_yaw, 10.0 if large else 7.0, Color("fffaf0"))
-			_draw_airplane_marker(player, player_yaw, 8.0 if large else 5.0, Color("195b57"))
+			_draw_airplane_marker(player, own_yaw, 10.0 if large else 8.0, PAPER)
+			_draw_airplane_marker(player, own_yaw, 8.0 if large else 6.0, Color("195b57"))
 		else:
-			draw_circle(player, 9.0 if large else 6.0, Color("fffaf0"))
-			var forward: Vector2 = Vector2(-sin(player_yaw), -cos(player_yaw))
-			var radius: float = 8.0 if large else 5.0
-			var triangle: PackedVector2Array = PackedVector2Array([player + forward * radius, player + forward.rotated(2.45) * radius, player + forward.rotated(-2.45) * radius])
-			draw_colored_polygon(triangle, Color("195b57"))
-		var area: Rect2 = _map_rect()
+			_draw_courier_marker(player, own_yaw, 7.5 if large else 6.5, Color("195b57"))
 		if not large:
-			draw_rect(Rect2(area.position, Vector2(area.size.x, 18.0)), Color(1.0, 0.98, 0.94, 0.86))
-			draw_string(ThemeDB.fallback_font, area.position + Vector2(4, 13), current_district(), HORIZONTAL_ALIGNMENT_LEFT, maxf(1.0, area.size.x - 29.0), 9, Color("435b57"))
-		draw_string(ThemeDB.fallback_font, area.position + Vector2(area.size.x - 25, 13), "N ↑", HORIZONTAL_ALIGNMENT_LEFT, -1.0, 11 if large else 9, Color("526454"))
-		var meters: float = 100.0 if large else 25.0
-		var scale_width: float = meters * area.size.x / _view_bounds().size.x
-		var scale_start: Vector2 = area.position + Vector2(7.0, area.size.y - 10.0)
-		draw_rect(Rect2(scale_start - Vector2(3.0, 15.0), Vector2(scale_width + 6.0, 21.0)), Color(1.0, 0.98, 0.94, 0.88))
-		draw_line(scale_start, scale_start + Vector2(scale_width, 0.0), Color("526454"), 2.0, true)
-		draw_line(scale_start - Vector2(0.0, 3.0), scale_start + Vector2(0.0, 3.0), Color("526454"), 1.0, true)
-		draw_line(scale_start + Vector2(scale_width, -3.0), scale_start + Vector2(scale_width, 3.0), Color("526454"), 1.0, true)
-		draw_string(ThemeDB.fallback_font, scale_start - Vector2(0.0, 5.0), "%d м" % int(meters), HORIZONTAL_ALIGNMENT_LEFT, -1.0, 10, Color("526454"))
+			draw_rect(Rect2(area.position, Vector2(area.size.x, 18.0)), Color(PAPER, 0.88))
+			draw_string(ThemeDB.fallback_font, area.position + Vector2(5, 13), current_district(), HORIZONTAL_ALIGNMENT_LEFT, maxf(1.0, area.size.x - 36.0), 10, Color("435b57"))
+		_draw_compass()
+		_draw_scale()
 
 
 func _ready() -> void :
@@ -856,7 +1039,7 @@ func _resize_scroll_overlays() -> void :
 			_cosmetic_items.columns = 2 if available.x >= 790.0 else 1
 	if is_instance_valid(_full_map):
 		# Keep the whole city visible when M opens, including on a 960 × 540 window.
-		_full_map.custom_minimum_size.y = clampf(available.y - 185.0, 260.0, 440.0)
+		_full_map.custom_minimum_size.y = clampf(available.y - 175.0, 260.0, 600.0)
 
 
 func _compact_button(text_value: String, callback: Callable, secondary: bool = false) -> Button:
@@ -1191,13 +1374,13 @@ func _build_game() -> void :
 	stats.add_child(_rank)
 	var mini_panel: PanelContainer = _card(_game)
 	mini_panel.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
-	mini_panel.offset_left = -216.0
+	mini_panel.offset_left = -260.0
 	mini_panel.offset_right = -24.0
 	mini_panel.offset_top = 171.0
-	mini_panel.offset_bottom = 363.0
+	mini_panel.offset_bottom = 407.0
 	mini_panel.add_theme_stylebox_override("panel", _style(CREAM, 16))
 	_mini_map = MapView.new()
-	_mini_map.custom_minimum_size = Vector2(152, 152)
+	_mini_map.custom_minimum_size = Vector2(204, 204)
 	_mini_map.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	mini_panel.add_child(_mini_map)
 	var clock: PanelContainer = _card(_game)
@@ -1401,7 +1584,7 @@ func _update_district_event(data: Dictionary) -> void:
 	_position_district_event()
 	_mini_map.update_district_event(event)
 	_full_map.update_district_event(event)
-	_map_event_label.text = "▲ Вы · ● Получение / доставка · ■ Гараж · пунктир — пешком · M — закрыть\nОранжевый контур: %s · %s · %s · +%d%% вовремя." % [name_value, district_name, countdown, percent] if active else "▲ Вы · ● Получение / доставка · ■ Гараж · пунктир — пешком · M — закрыть\nМини-карта показывает соседние улицы; здесь — весь город и его районы."
+	_map_event_label.text = "▲ Вы · жёлтая метка — получение · бирюзовая — доставка · домик — гараж · круг «?» — адрес по подсказке · пунктир — пешком · M — закрыть\nОранжевый контур: %s · %s · %s · +%d%% вовремя." % [name_value, district_name, countdown, percent] if active else "▲ Вы · жёлтая метка — получение · бирюзовая — доставка · домик — гараж · круг «?» — адрес по подсказке · пунктир — пешком · M — закрыть\nМини-карта поворачивается по направлению движения; здесь — весь город, север сверху."
 	var order_event: Dictionary = data.get("order_event", {})
 	var was_visible: bool = _order_event_hint.visible
 	_order_event_hint.visible = _has_active_order and not String(order_event.get("id", "")).is_empty()
@@ -1810,7 +1993,7 @@ func _build_orders() -> void :
 
 
 func _build_map() -> void :
-	var items: Array[Control] = _scroll_overlay(Vector2(650, 610))
+	var items: Array[Control] = _scroll_overlay(Vector2(820, 760))
 	_map = items[0]
 	var content: VBoxContainer = _vbox(items[1], 10)
 	var header: HBoxContainer = HBoxContainer.new()
@@ -1821,10 +2004,10 @@ func _build_map() -> void :
 	header.add_child(_button("Закрыть", _close_modal, true))
 	_full_map = MapView.new()
 	_full_map.large = true
-	_full_map.custom_minimum_size = Vector2(580, 440)
+	_full_map.custom_minimum_size = Vector2(740, 560)
 	_full_map.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	content.add_child(_full_map)
-	_map_event_label = _label("▲ Вы · ● Получение / доставка · ■ Гараж · пунктир — пешком · M — закрыть\nМини-карта показывает соседние улицы; здесь — весь город и его районы.", 12, MUTED)
+	_map_event_label = _label("▲ Вы · жёлтая метка — получение · бирюзовая — доставка · домик — гараж · круг «?» — адрес по подсказке · пунктир — пешком · M — закрыть\nМини-карта поворачивается по направлению движения; здесь — весь город, север сверху.", 12, MUTED)
 	_map_event_label.name = "DistrictEventMapLegend"
 	_map_event_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	content.add_child(_map_event_label)
@@ -2991,7 +3174,7 @@ func show_orders(visible: bool) -> void :
 
 func show_map(visible: bool, player_position: Vector3 = Vector3.ZERO, target_position: Vector3 = Vector3.ZERO) -> void :
 	_map.visible = visible
-	_full_map.update_positions(player_position, target_position, bool(_last_data.get("has_target", false)))
+	_full_map.update_positions(player_position, target_position, bool(_last_data.get("has_target", false)), bool(_last_data.get("target_fuzzy", false)))
 	if visible:
 		_orders.hide()
 		_pause.hide()
@@ -3070,9 +3253,11 @@ func update_hud(data: Dictionary, other_players: Array = []) -> void :
 		button.disabled = _has_active_order or bool(button.get_meta("level_locked", false))
 	var player_position: Vector3 = data.get("player_position", Vector3.ZERO)
 	var target_position: Vector3 = data.get("target_position", Vector3.ZERO)
-	_mini_map.update_positions(player_position, target_position, _has_active_order)
-	_full_map.update_positions(player_position, target_position, _has_active_order)
+	var target_fuzzy: bool = bool(data.get("target_fuzzy", false))
+	_mini_map.update_positions(player_position, target_position, _has_active_order, target_fuzzy)
+	_full_map.update_positions(player_position, target_position, _has_active_order, target_fuzzy)
 	_mini_map.update_navigation(nav, float(data.get("player_yaw", 0.0)), String(data.get("order_state", "")) == "PickedUp", active_vehicle)
+	_mini_map.update_heading(float(data.get("map_heading", data.get("player_yaw", 0.0))))
 	_full_map.update_navigation(nav, float(data.get("player_yaw", 0.0)), String(data.get("order_state", "")) == "PickedUp", active_vehicle)
 	var peers: Array = other_players if not other_players.is_empty() else data.get("other_players", [])
 	var visible_peers: Array = []
