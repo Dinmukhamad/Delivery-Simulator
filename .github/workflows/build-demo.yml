@@ -79,6 +79,18 @@ jobs:
               if result.returncode or "SCRIPT ERROR:" in output or marker not in output:
                   raise SystemExit("Expanded city checks failed: " + name)
           PY
+      - name: Verify gameplay expansion inside the solo game
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          result = subprocess.run([os.environ["GODOT_BINARY"], "--headless", "--path", "GodotDemo", "--script", "tests/gameplay_expansion_game.gd", "--", "--test-mode", "--expansion"], capture_output=True, text=True, timeout=360)
+          output = result.stdout + result.stderr
+          pathlib.Path("build-reports/gameplay-expansion-game-tests.log").write_text(output)
+          print(output)
+          if result.returncode or "SCRIPT ERROR:" in output or "GAMEPLAY_EXPANSION_GAME_TESTS:" not in output:
+              raise SystemExit("Gameplay expansion game checks failed")
+          PY
       - name: Verify Team Shift server rules
         shell: bash
         run: |

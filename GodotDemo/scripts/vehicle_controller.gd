@@ -27,6 +27,8 @@ var speed: = 0.0
 var remote_mode: = false
 var is_carrying: = false
 var combat_health: int = 100
+## Множитель максимальной скорости от городских происшествий (ливень, пробки).
+var speed_multiplier: float = 1.0
 
 var _remote: = false
 var _visual: Node3D
@@ -146,7 +148,7 @@ func _physics_process(delta: float) -> void :
 	_steering = 0.0
 	if occupied and controls_enabled:
 		var throttle: = Input.get_action_strength("move_forward") - Input.get_action_strength("move_back")
-		var max_speed: = _value("max_speed", 13.0)
+		var max_speed: float = _value("max_speed", 13.0) * speed_multiplier
 		var reverse_speed: = _value("reverse_speed", 3.0)
 		var acceleration: = _value("acceleration", 8.0)
 		var braking: = _value("braking", 12.0)

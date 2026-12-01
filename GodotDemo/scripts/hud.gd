@@ -2875,6 +2875,9 @@ func show_results(stats: Dictionary, leaderboard: Array = []) -> void :
 	var air_losses: int = maxi(0, int(stats.get("air_losses", 0)))
 	if air_kills > 0 or air_losses > 0:
 		_results_numbers.text += "\nВоздушный бой   %d сбито · %d потерь" % [air_kills, air_losses]
+	var expansion_lines: Array = stats.get("expansion_lines", [])
+	if not expansion_lines.is_empty():
+		_results_numbers.text += "\n\n" + "\n".join(PackedStringArray(expansion_lines))
 	_update_team_results(stats)
 	var entries: Array = leaderboard if not leaderboard.is_empty() else stats.get("leaderboard", [])
 	for child: Node in _leaderboard_rows.get_children():
@@ -2915,7 +2918,10 @@ func set_orders(orders: Array[Dictionary]) -> void :
 		card.add_child(row)
 		var details: VBoxContainer = _vbox(row, 3)
 		details.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		var card_title: Label = _label(String(order.get("title", "Доставка")), 17)
+		var expansion: Dictionary = order.get("expansion", {})
+		var mystery: bool = (expansion.get("modifiers", []) as Array).has("mystery")
+		var title_text: String = "%s → адрес по подсказке" % String(order.get("pickup_name", "")) if mystery else String(order.get("title", "Доставка"))
+		var card_title: Label = _label(title_text, 17)
 		card_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		card_title.custom_minimum_size.x = 180.0
 		details.add_child(card_title)
@@ -2927,7 +2933,12 @@ func set_orders(orders: Array[Dictionary]) -> void :
 			badge.set_meta("event_id", event_id)
 			details.add_child(badge)
 			_event_order_badges.append({"label": badge, "id": event_id, "name": String(order.get("event_name", "Обеденный час")), "remaining": float(order.get("event_remaining", 0.0)), "available": bool(order.get("event_bonus_available", false)), "bonus": maxi(0, int(order.get("event_bonus_money", order.get("event_bonus", 0))))})
-		var route: Label = _label("%s → %s" % [String(order.get("pickup_name", "")), String(order.get("delivery_name", ""))], 13, MUTED)
+		if not expansion.is_empty():
+			var has_modifiers: bool = not (expansion.get("modifiers", []) as Array).is_empty()
+			var client_line: Label = _label(String(expansion.get("board_line", "")), 13, EVENT_ORANGE if has_modifiers else TEAL)
+			client_line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			details.add_child(client_line)
+		var route: Label = _label("%s → %s" % [String(order.get("pickup_name", "")), "???" if mystery else String(order.get("delivery_name", ""))], 13, MUTED)
 		route.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		details.add_child(route)
 		var district_route: String = String(order.get("district_route", ""))
@@ -2950,6 +2961,11 @@ func set_orders(orders: Array[Dictionary]) -> void :
 			var bonus_hint: Label = _label("Качество: до +%s ₸" % _amount(quality_bonus), 12, MUTED)
 			bonus_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 			action.add_child(bonus_hint)
+		var preview: int = int(expansion.get("reward_preview", 0))
+		if preview > base_reward:
+			var preview_hint: Label = _label("С бонусами до %s ₸" % _amount(preview), 12, TEAL)
+			preview_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			action.add_child(preview_hint)
 		var locked: bool = bool(order.get("locked", false))
 		var id: int = int(order.get("id", 0))
 		var required_level: int = maxi(1, int(order.get("required_level", 1)))
@@ -3025,6 +3041,9 @@ func update_hud(data: Dictionary, other_players: Array = []) -> void :
 	_update_district_event(data)
 	_update_air_combat(data)
 	_deliveries.text = "Доставлено: %d" % int(data.get("deliveries", 0))
+	var expansion_line: String = String(data.get("expansion_line", ""))
+	if not expansion_line.is_empty():
+		_deliveries.text += " · " + expansion_line
 	var active_vehicle: String = String(data.get("active_vehicle", "walking"))
 	var riding: bool = active_vehicle in VEHICLE_TYPES
 	_vehicle.text = "%s · %d км/ч" % [_vehicle_name(active_vehicle), roundi(absf(float(data.get("vehicle_speed", 0.0))) * 3.6)] if riding else "Пешком"
@@ -3043,6 +3062,9 @@ func update_hud(data: Dictionary, other_players: Array = []) -> void :
 	_interaction.text = interaction
 	_interaction_panel.visible = not interaction.is_empty()
 	_orders_hint.text = "Активный заказ уже принят. Завершите доставку или откажитесь." if _has_active_order else "Выберите маршрут и отправляйтесь к точке получения."
+	var contracts: Array = data.get("expansion_contracts", [])
+	if not contracts.is_empty():
+		_orders_hint.text += "\nКонтракты смены:   " + "   ".join(PackedStringArray(contracts))
 	_abandon_button.visible = _has_active_order
 	for button: Button in _accept_buttons:
 		button.disabled = _has_active_order or bool(button.get_meta("level_locked", false))

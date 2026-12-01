@@ -171,7 +171,7 @@ func accept(order: Dictionary, now: float, vehicle: String = "walking") -> Dicti
 		"visited": [destination.id],
 	}
 	var customer: Dictionary = expansion.customer
-	var messages: Array = ["Заказ от %s (%s): «%s»" % [customer.name, customer.mood_name, customer.request]]
+	var messages: Array = ["Клиент: %s (%s) — «%s»" % [customer.name, customer.mood_name, customer.request]]
 	for text in effects.descriptions:
 		if not String(text).is_empty():
 			messages.append(String(text))

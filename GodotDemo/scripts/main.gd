@@ -18,6 +18,7 @@ const CosmeticCatalog = preload("res://scripts/cosmetic_catalog.gd")
 const CheatCodeRules = preload("res://scripts/cheat_code_rules.gd")
 const AircraftCombatRules = preload("res://scripts/aircraft_combat_rules.gd")
 const CombatEffectsScript = preload("res://scripts/combat_effects.gd")
+const ShiftDirector = preload("res://scripts/shift_director.gd")
 const SAVE_PATH: = "user://profile.json"
 const DEMO_VERSION: = "0.16.0"
 
@@ -74,6 +75,12 @@ var _last_aircraft_fire_msec: int = -1000
 var _last_aircraft_shot_id: int = 0
 var _solo_aircraft_shot_id: int = 0
 var _vehicle_generation_floor: Dictionary = {}
+# Gameplay expansion (одиночная смена): клиенты, серии, особые заказы, контракты, происшествия.
+var director
+var expansion_config: Dictionary = {}
+var expansion_enabled: bool = false
+var _expansion_running: bool = false
+var _expansion_tick: float = 0.0
 
 func _ready() -> void :
 	test_mode = OS.get_cmdline_user_args().has("--test-mode")
@@ -81,6 +88,10 @@ func _ready() -> void :
 	balance = _load_balance()
 	city_order_config = CityOrderRules.load_config()
 	district_event_config = DistrictEventRules.load_config()
+	expansion_config = ShiftDirector.load_config()
+	# Существующие тесты проверяют точные награды, поэтому в --test-mode модуль включается флагом --expansion.
+	expansion_enabled = not expansion_config.is_empty() and (not test_mode or OS.get_cmdline_user_args().has("--expansion"))
+	director = ShiftDirector.new()
 	vehicle_defs = VehicleCatalogScript.load_definitions()
 	cosmetic_defs = CosmeticCatalog.load_definitions()
 	profile = _load_profile()
@@ -209,11 +220,11 @@ func _process(delta: float) -> void :
 		_solo_elapsed_seconds += minf(maxf(delta, 0.0), maxf(shift_remaining, 0.0))
 		shift_remaining = maxf(0.0, shift_remaining - delta)
 		_advance_solo_event()
+		_expansion_process(delta)
 		if not active_order.is_empty() and active_order.get("type", "standard") == "express":
 			active_order["remaining"] = maxf(0.0, float(active_order["remaining"]) - delta)
 			if float(active_order["remaining"]) <= 0.0:
-				_abandon_order()
-				hud.notify("Время экспресс-заказа вышло. Возьмите новый заказ.")
+				_abandon_order(true)
 		if shift_remaining <= 0.0:
 			_end_shift()
 		_update_hud()
@@ -326,10 +337,13 @@ func _begin_shift() -> void :
 	state = "playing"
 	modal = ""
 	hud.show_game()
+	var expansion_intro: Array = _expansion_begin()
 	_fill_orders(true)
 	_update_hud()
 	_open_orders()
-	hud.notify("Выберите заказ, заберите коробку и доставьте ее по адресу.")
+	hud.notify("Выберите заказ, заберите коробку и доставьте её по адресу.")
+	if not expansion_intro.is_empty():
+		hud.notify(_lines(expansion_intro))
 
 func _reset_shift_stats() -> void :
 	shift_stats = {"deliveries": 0, "money": 0, "xp": 0, "best_delivery": 0, "time_used": 0.0, "event_deliveries": 0, "event_bonus_money": 0}
@@ -405,6 +419,7 @@ func _fill_orders(first: bool = false) -> void:
 		var order: Dictionary = _make_order(first and normal.is_empty(), local_only)
 		if order.is_empty():
 			break
+		order = _expansion_decorate(order)
 		orders.append(order)
 		normal.append(order)
 	if event.get("phase", "") == "active":
@@ -414,7 +429,7 @@ func _fill_orders(first: bool = false) -> void:
 			if order.is_empty():
 				break
 			next_order_id += 1
-			orders.append(order)
+			orders.append(_expansion_decorate(order))
 			event_count += 1
 	for order: Dictionary in orders:
 		DistrictEventRules.publish_order_fields(order, _solo_elapsed_seconds, state == "playing", district_event_config)
@@ -449,7 +464,9 @@ func _accept_order(order_id: int) -> void :
 		_fill_orders()
 		city.set_objective(active_order["pickup_position"], "Забрать: " + str(active_order["pickup_name"]), Color("efb84e"))
 		_close_modal()
-		hud.notify("Заказ принят. Идите к золотому маркеру и нажмите E.")
+		var accept_lines: Array = ["Заказ принят. Идите к золотому маркеру и нажмите E."]
+		accept_lines.append_array(_expansion_accept())
+		hud.notify(_lines(accept_lines))
 		_update_hud()
 		return
 
@@ -490,8 +507,10 @@ func _interact() -> void :
 		active_order["state"] = "PickedUp"
 		_play_sound("pickup")
 		player.set_carrying(true)
-		city.set_objective(active_order["delivery_position"], "Доставить: " + str(active_order["delivery_name"]), Color("42c4b5"))
-		hud.notify("Коробка у вас. Доставьте ее к бирюзовому маркеру.")
+		var pickup_lines: Array = ["Коробка у вас. Доставьте её к бирюзовому маркеру." if not _expansion_hidden() else "Коробка у вас. Ищите получателя по подсказке."]
+		pickup_lines.append_array(_expansion_pickup())
+		_set_delivery_objective()
+		hud.notify(_lines(pickup_lines))
 	elif active_order["state"] == "PickedUp":
 		_complete_delivery()
 	_update_hud()
@@ -503,23 +522,34 @@ func _complete_delivery() -> void :
 		return
 
 	var completed: Dictionary = active_order.duplicate(true)
-	active_order.clear()
-	if navigation != null:
-		navigation.clear()
-	var money: int = int(completed["reward"])
-	var xp: int = int(completed["xp"])
-	if completed["type"] == "express":
-		money += int(round(float(completed["remaining"]) / float(completed["time_limit"]) * 80.0))
-		profile["express_deliveries"] = int(profile["express_deliveries"]) + 1
-	elif completed["type"] == "fragile":
-		money += FragileRules.quality_bonus(completed)
-	var event_bonus: int = DistrictEventRules.bonus_for_delivery(completed, money, _solo_elapsed_seconds, district_event_config)
-	money += event_bonus
-	if DistrictEventRules.is_event_order(completed):
-		_solo_event_delivered += 1
-		_solo_event_bonus_money += event_bonus
-		shift_stats["event_deliveries"] = int(shift_stats.get("event_deliveries", 0)) + 1
-		shift_stats["event_bonus_money"] = int(shift_stats.get("event_bonus_money", 0)) + event_bonus
+	# Остановки цепочки после первой оплачивает только модуль расширения.
+	var chain_leg: int = int(completed.get("chain_leg", 0))
+	var money: int = 0
+	var xp: int = 0
+	var event_bonus: int = 0
+	if chain_leg == 0:
+		money = int(completed["reward"])
+		xp = int(completed["xp"])
+		if completed["type"] == "express":
+			money += int(round(float(completed["remaining"]) / float(completed["time_limit"]) * 80.0))
+			profile["express_deliveries"] = int(profile["express_deliveries"]) + 1
+		elif completed["type"] == "fragile":
+			money += FragileRules.quality_bonus(completed)
+		event_bonus = DistrictEventRules.bonus_for_delivery(completed, money, _solo_elapsed_seconds, district_event_config)
+		money += event_bonus
+		if DistrictEventRules.is_event_order(completed):
+			_solo_event_delivered += 1
+			_solo_event_bonus_money += event_bonus
+			shift_stats["event_deliveries"] = int(shift_stats.get("event_deliveries", 0)) + 1
+			shift_stats["event_bonus_money"] = int(shift_stats.get("event_bonus_money", 0)) + event_bonus
+	var expansion: Dictionary = _expansion_deliver(completed, money, xp)
+	money = maxi(0, money + int(expansion.get("extra_money", 0)))
+	xp = maxi(0, xp + int(expansion.get("extra_xp", 0)))
+	var next_stop: Dictionary = expansion.get("continue_to", {})
+	if next_stop.is_empty():
+		active_order.clear()
+		if navigation != null:
+			navigation.clear()
 	var previous_level: int = int(profile["level"])
 	profile["money"] = mini(CheatCodeRules.MAX_PROFILE_VALUE, int(profile["money"]) + money)
 	profile["xp"] = mini(CheatCodeRules.MAX_PROFILE_VALUE, int(profile["xp"]) + xp)
@@ -532,32 +562,40 @@ func _complete_delivery() -> void :
 	shift_stats["xp"] = int(shift_stats["xp"]) + xp
 	shift_stats["best_delivery"] = maxi(int(shift_stats["best_delivery"]), money)
 	profile["best_shift"] = maxi(int(profile["best_shift"]), int(shift_stats["money"]))
-	player.set_carrying(false)
-	city.clear_objective()
+	if next_stop.is_empty():
+		player.set_carrying(false)
+		city.clear_objective()
+	else:
+		_continue_chain(next_stop)
 	var saved: bool = _save_profile()
 	_play_sound("delivery")
 	if int(profile["level"]) > previous_level:
 		_play_sound("level_up")
-	var event_notice: String = " · Бонус обеденного часа +%d ₸" % event_bonus if event_bonus > 0 else (" · Заказ события: обычная награда" if DistrictEventRules.is_event_order(completed) else "")
-	hud.notify("Доставка завершена! +%d ₸ · +%d XP%s%s" % [money, xp, event_notice,
-		" · Новый уровень %d!" % int(profile["level"]) if int(profile["level"]) > previous_level else ""])
+	var event_notice: String = " · Бонус обеденного часа +%d ₸" % event_bonus if event_bonus > 0 else (" · Заказ события: обычная награда" if DistrictEventRules.is_event_order(completed) and chain_leg == 0 else "")
+	var delivery_lines: Array = ["Доставка завершена! +%d ₸ · +%d XP%s%s" % [money, xp, event_notice,
+		" · Новый уровень %d!" % int(profile["level"]) if int(profile["level"]) > previous_level else ""]]
+	delivery_lines.append_array(expansion.get("messages", []))
+	hud.notify(_lines(delivery_lines))
 	if not saved:
 		hud.notify("Доставка засчитана, но файл прогресса не удалось записать.")
 	_fill_orders()
+	_update_hud()
 
-func _abandon_order() -> void :
+func _abandon_order(expired: bool = false) -> void :
 	if _lan_active():
 		if state == "playing":
 			lan_session.request_action("abandon")
 		return
 	if active_order.is_empty():
 		return
+	var lines: Array = ["Время экспресс-заказа вышло. Возьмите новый заказ." if expired else "Заказ отменён. За завершённые доставки прогресс сохранён."]
+	lines.append_array(_expansion_fail(expired))
 	active_order.clear()
 	if navigation != null:
 		navigation.clear()
 	player.set_carrying(false)
 	city.clear_objective()
-	hud.notify("Заказ отменен. За завершенные доставки прогресс сохранен.")
+	hud.notify(_lines(lines))
 	_update_hud()
 
 func _update_hud() -> void :
@@ -567,13 +605,20 @@ func _update_hud() -> void :
 	var interaction: String = "Tab — выбрать заказ"
 	var distance: float = 0.0
 	if not active_order.is_empty():
-		order_title = str(active_order["type_name"]) + " · " + str(active_order["title"])
+		order_title = str(active_order["type_name"]) + " · " + (str(active_order["title"]) if not _expansion_is_mystery() else "%s → адрес по подсказке" % str(active_order["pickup_name"]))
 		var picked: bool = active_order["state"] == "PickedUp"
 		status = "Доставьте коробку клиенту" if picked else "Заберите коробку"
+		if _expansion_on() and director.has_active_order():
+			# Короткая форма: карточка заказа в HUD вмещает около 45 символов.
+			var customer_name: String = str(director.active.get("customer", {}).get("name", ""))
+			status = ("Вручите: %s" if picked else "Заберите коробку · %s") % customer_name
 		target_name = str(active_order["delivery_name"] if picked else active_order["pickup_name"])
-		distance = player.global_position.distance_to(_target_position())
+		if picked and _expansion_hidden():
+			target_name = "Где-то в районе «%s»" % str(active_order.get("delivery_district", "города"))
+		distance = player.global_position.distance_to(_guidance_target())
 		if active_order["type"] == "express":
 			status += " · осталось %d с" % int(ceil(float(active_order["remaining"])))
+		status += _expansion_status()
 		interaction = ("E — передать коробку" if picked else "E — забрать коробку") if _can_interact() else "Идите к маркеру · M — карта"
 	if player.is_riding():
 		interaction = "W/S — газ / тормоз · A/D — поворот · F — выйти после остановки"
@@ -586,8 +631,8 @@ func _update_hud() -> void :
 		interaction = "E — открыть гараж"
 	elif _nearest_vehicle_owner() >= 0:
 		interaction = "F — сесть в свой транспорт" if _nearest_vehicle_owner() == _local_vehicle_owner() else "Этот транспорт принадлежит другому курьеру"
-	var route_key: String = "" if active_order.is_empty() else "%s:%s:%s" % [active_order.get("id", 0), active_order.get("state", ""), _target_position()]
-	var route_data: Dictionary = navigation.guidance(player.global_position, _target_position(), route_key, _active_vehicle_name())
+	var route_key: String = "" if active_order.is_empty() else "%s:%s:%s" % [active_order.get("id", 0), active_order.get("state", ""), _guidance_target()]
+	var route_data: Dictionary = navigation.guidance(player.global_position, _guidance_target(), route_key, _active_vehicle_name())
 	if not active_order.is_empty():
 		distance = float(route_data.get("distance", 0.0))
 	var handoffs: Dictionary = _handoff_view()
@@ -597,7 +642,9 @@ func _update_hud() -> void :
 		interaction += " · Tab — передать другу"
 	var pose: Dictionary = player.get_network_pose()
 	var aim: Dictionary = _aircraft_aim_view()
+	var expansion_hud: Dictionary = _expansion_hud()
 	hud.update_hud({
+		"expansion_line": str(expansion_hud.get("line", "")), "expansion_contracts": expansion_hud.get("contracts", []),
 		"team": _network_team, "handoffs": handoffs,
 		"district_event": _district_event_view(), "order_event": _order_event_view(),
 		"handoff_candidates": _handoff_candidates(),
@@ -607,7 +654,7 @@ func _update_hud() -> void :
 		"order_title": order_title, "order_status": status, "target_name": target_name, 
 		"distance": distance, "interaction": interaction, "deliveries": int(shift_stats["deliveries"]), 
 		"carrying": player.is_carrying, "player_position": player.global_position, 
-		"target_position": _target_position(), "has_target": not active_order.is_empty(), 
+		"target_position": _guidance_target(), "has_target": not active_order.is_empty(), 
 		"other_players": _other_player_map_positions(), 
 		"active_vehicle": _active_vehicle_name(),
 		"vehicle_health": int(player.riding_vehicle.combat_health) if player.is_riding() else AircraftCombatRules.MAX_HEALTH,
@@ -646,7 +693,7 @@ func _open_map() -> void :
 	_set_gameplay_controls(false)
 	player.set_mouse_captured(false)
 	_update_hud()
-	hud.show_map(true, player.global_position, _target_position())
+	hud.show_map(true, player.global_position, _guidance_target())
 
 func _close_modal() -> void :
 	_dismiss_cheats()
@@ -704,6 +751,7 @@ func _end_shift() -> void :
 	player.set_mouse_captured(false)
 	var results: Dictionary = shift_stats.duplicate(true)
 	results["district_event"] = _district_event_view()
+	results["expansion_lines"] = _expansion_end()
 	hud.show_results(results)
 
 func _record_best_shift() -> void :
@@ -841,10 +889,15 @@ func _load_profile() -> Dictionary:
 	result["rank"] = _rank_for_level(int(result["level"]))
 	result.merge(VehicleCatalogScript.sanitize_profile_vehicles(parsed), true)
 	result.merge(CosmeticCatalog.sanitize_profile(parsed), true)
+	# Данные расширения проверяет ShiftDirector.import_profile при старте смены.
+	if parsed.get("expansion", null) is Dictionary:
+		result["expansion"] = parsed["expansion"]
 	return result
 
 func _save_profile() -> bool:
 	profile.merge(CosmeticCatalog.sanitize_profile(profile), true)
+	if _expansion_running and director != null:
+		profile["expansion"] = director.export_profile()
 	if test_mode:
 		return true
 	var temporary: String = SAVE_PATH + ".tmp"
@@ -1216,6 +1269,9 @@ func _toggle_vehicle(owner_id: int = -1) -> void :
 		vehicle.set_controls_enabled(false)
 		player.correct_network_position(exit_position)
 	else:
+		if _expansion_on() and not director.can_use_vehicle(str(vehicle.definition.get("id", ""))):
+			hud.notify("Тяжёлую посылку на этом транспорте не увезти. Несите пешком или возьмите скутер или автомобиль.")
+			return
 		if not vehicle.can_disembark() or not VehiclePlacementScript.is_near_floor(city, vehicle.global_position):
 			hud.notify("Сесть в транспорт можно после его приземления.")
 			return
@@ -2018,3 +2074,183 @@ func _reset_aircraft_combat() -> void:
 	_network_air_combat.clear()
 	if is_instance_valid(combat_effects):
 		combat_effects.clear_effects()
+
+
+# --- Gameplay expansion (одиночная смена) -----------------------------------
+# В LAN награды считает Host (lan_authority.gd); туда модуль пока не подключён.
+
+func _expansion_on() -> bool:
+	return _expansion_running and director != null and not _lan_active()
+
+
+func _lines(values: Array) -> String:
+	var parts: PackedStringArray = PackedStringArray()
+	for value: Variant in values:
+		if not str(value).is_empty():
+			parts.append(str(value))
+	return "\n".join(parts)
+
+
+func _expansion_begin() -> Array:
+	_expansion_running = false
+	_expansion_tick = 0.0
+	if player != null:
+		player.movement_limits = {}
+	if not expansion_enabled or _lan_active():
+		return []
+	var districts: Array = []
+	for district: Variant in city.get_map_layout().get("districts", []):
+		if district is Dictionary:
+			districts.append({"id": str(district.get("id", "")), "name": str(district.get("name", ""))})
+	var saved: Variant = profile.get("expansion", {})
+	var start: Dictionary = director.start_shift(expansion_config, saved if saved is Dictionary else {}, int(profile["level"]), randi(), float(balance.get("shift_seconds", 900)), districts)
+	_expansion_running = true
+	return start.get("messages", [])
+
+
+func _expansion_end() -> Array:
+	if not _expansion_on():
+		_expansion_running = false
+		return []
+	var summary: Dictionary = director.end_shift()
+	profile["expansion"] = director.export_profile()
+	_save_profile()
+	_expansion_running = false
+	player.movement_limits = {}
+	return (summary.get("lines", []) as Array).slice(0, 8)
+
+
+func _expansion_decorate(order: Dictionary) -> Dictionary:
+	if not _expansion_on():
+		return order
+	return director.decorate_order(order)
+
+
+func _expansion_accept() -> Array:
+	if not _expansion_on():
+		return []
+	return director.accept(active_order, _solo_elapsed_seconds, _active_vehicle_name()).get("messages", [])
+
+
+func _expansion_pickup() -> Array:
+	if not _expansion_on():
+		return []
+	return director.pickup(_solo_elapsed_seconds).get("messages", [])
+
+
+func _expansion_deliver(completed: Dictionary, money: int, xp: int) -> Dictionary:
+	if not _expansion_on() or not director.has_active_order():
+		return {}
+	var quality: int = roundi(float(completed.get("quality", 100.0))) if str(completed.get("type", "")) == "fragile" else -1
+	return director.deliver(_solo_elapsed_seconds, {
+		"base_reward": money,
+		"base_xp": xp,
+		"quality": quality,
+		"vehicle": "walking",
+		"chain_candidates": city.delivery_points,
+	})
+
+
+func _expansion_fail(expired: bool) -> Array:
+	if not _expansion_on() or not director.has_active_order():
+		return []
+	var result: Dictionary = director.expire(_solo_elapsed_seconds) if expired else director.abandon(_solo_elapsed_seconds)
+	return result.get("messages", [])
+
+
+func _expansion_process(delta: float) -> void:
+	if not _expansion_on():
+		return
+	_expansion_tick -= delta
+	if _expansion_tick > 0.0:
+		return
+	_expansion_tick = 0.25
+	player.movement_limits = director.movement_constraints()
+	for owner_id: Variant in vehicles:
+		var vehicle = vehicles[owner_id]
+		if is_instance_valid(vehicle):
+			vehicle.speed_multiplier = director.vehicle_speed_multiplier(_solo_elapsed_seconds, str(vehicle.definition.get("id", "")))
+	var notices: Array = []
+	for event: Dictionary in director.update(_solo_elapsed_seconds, player.global_position):
+		if str(event.get("kind", "")) == "mystery_revealed" and str(active_order.get("state", "")) == "PickedUp":
+			_set_delivery_objective()
+		notices.append(str(event.get("message", "")))
+	if not notices.is_empty():
+		hud.notify(_lines(notices))
+
+
+func _expansion_is_mystery() -> bool:
+	return _expansion_on() and director.has_active_order() and not director.is_destination_visible()
+
+
+## Точный адрес скрыт: только после получения посылки и пока курьер не подошёл близко.
+func _expansion_hidden() -> bool:
+	return _expansion_is_mystery() and str(active_order.get("state", "")) == "PickedUp"
+
+
+func _set_delivery_objective() -> void:
+	if active_order.is_empty():
+		return
+	if _expansion_hidden():
+		city.clear_objective()
+	else:
+		city.set_objective(active_order["delivery_position"], "Доставить: " + str(active_order["delivery_name"]), Color("42c4b5"))
+
+
+## Куда вести навигацию: к цели или, для адреса по подсказке, в нужный район.
+func _guidance_target() -> Vector3:
+	if not _expansion_hidden():
+		return _target_position()
+	if active_order.has("expansion_anchor"):
+		return active_order["expansion_anchor"]
+	var district_id: String = str(active_order.get("delivery_district_id", ""))
+	var center: Vector3 = _target_position()
+	for district: Variant in city.get_map_layout().get("districts", []):
+		if district is Dictionary and str(district.get("id", "")) == district_id and district.get("rect") is Rect2:
+			var middle: Vector2 = (district["rect"] as Rect2).get_center()
+			center = Vector3(middle.x, 0.0, middle.y)
+	var anchor: Vector3 = center
+	var best: float = INF
+	for point: Dictionary in city.delivery_points:
+		if str(point.get("district_id", "")) != district_id or str(point.get("id", "")) == str(active_order.get("delivery_id", "")):
+			continue
+		var d: float = (point["position"] as Vector3).distance_to(center)
+		if d < best:
+			best = d
+			anchor = point["position"]
+	active_order["expansion_anchor"] = anchor
+	return anchor
+
+
+func _continue_chain(stop: Dictionary) -> void:
+	active_order["chain_leg"] = int(active_order.get("chain_leg", 0)) + 1
+	active_order["delivery_id"] = str(stop.get("id", ""))
+	active_order["delivery_name"] = str(stop.get("name", ""))
+	active_order["delivery_position"] = stop.get("position", active_order["delivery_position"])
+	active_order["delivery_district_id"] = str(stop.get("district_id", ""))
+	active_order["delivery_district"] = str(stop.get("district_name", ""))
+	active_order["title"] = "Цепочка → %s" % str(stop.get("name", ""))
+	active_order.erase("expansion_anchor")
+	if navigation != null:
+		navigation.clear()
+	_set_delivery_objective()
+
+
+func _expansion_status() -> String:
+	if not _expansion_on() or not director.has_active_order():
+		return ""
+	var text: String = ""
+	var fresh: float = director.current_freshness(_solo_elapsed_seconds)
+	if fresh >= 0.0:
+		text += " · еда %d%%" % roundi(fresh * 100.0)
+	if not bool(director.movement_constraints().get("can_sprint", true)):
+		text += " · тяжёлая"
+	return text
+
+
+func _expansion_hud() -> Dictionary:
+	if not _expansion_on():
+		return {}
+	var rating: float = ShiftDirector.Progression.average_rating(director.rating_history)
+	var line: String = "Серия %d · рейтинг %.1f★" % [int(director.streak), rating]
+	return {"line": line, "contracts": director.contracts_lines()}

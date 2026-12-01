@@ -20,6 +20,8 @@ var camera: Camera3D
 var is_carrying: = false
 var controls_enabled: = false
 var riding_vehicle: Node3D
+## Ограничения от особых заказов (тяжёлая посылка): walk_speed_multiplier, can_sprint, can_jump.
+var movement_limits: Dictionary = {}
 
 var _visual: Node3D
 var _left_leg: Node3D
@@ -116,8 +118,8 @@ func _physics_process(delta: float) -> void :
 	if controls_enabled:
 		input_direction = Input.get_vector("move_left", "move_right", "move_forward", "move_back")
 	var direction: = Basis(Vector3.UP, _camera_yaw) * Vector3(input_direction.x, 0.0, input_direction.y)
-	var running: = controls_enabled and Input.is_action_pressed("sprint")
-	var speed: = RUN_SPEED if running else WALK_SPEED
+	var running: = controls_enabled and Input.is_action_pressed("sprint") and bool(movement_limits.get("can_sprint", true))
+	var speed: float = (RUN_SPEED if running else WALK_SPEED) * float(movement_limits.get("walk_speed_multiplier", 1.0))
 	velocity.x = direction.x * speed
 	velocity.z = direction.z * speed
 
@@ -125,7 +127,7 @@ func _physics_process(delta: float) -> void :
 		velocity.y -= GRAVITY * delta
 	elif velocity.y < 0.0:
 		velocity.y = -0.1
-	if controls_enabled and is_on_floor() and Input.is_action_just_pressed("jump"):
+	if controls_enabled and is_on_floor() and Input.is_action_just_pressed("jump") and bool(movement_limits.get("can_jump", true)):
 		velocity.y = JUMP_SPEED
 
 	move_and_slide()
