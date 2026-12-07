@@ -274,6 +274,7 @@ func set_occupied(value: bool) -> void :
 	if is_instance_valid(_parcel):
 		_parcel.visible = is_carrying and occupied
 	if is_instance_valid(_identity_label):
+		_identity_label.visible = value and not _identity_name.is_empty()
 		if is_airplane():
 			_identity_label.position.y = 3.1 if value else 2.6
 		else:
@@ -296,7 +297,8 @@ func set_network_identity(display_name: String, color_index: int = 0) -> void :
 			_identity_materials[index].albedo_color = IDENTITY_COLORS[_identity_index][index]
 	if is_instance_valid(_identity_label):
 		_identity_label.text = display_name
-		_identity_label.visible = not display_name.is_empty()
+		# Ник показывается над водителем, а не над пустым припаркованным транспортом.
+		_identity_label.visible = occupied and not display_name.is_empty()
 
 
 

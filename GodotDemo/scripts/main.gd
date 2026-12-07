@@ -21,6 +21,7 @@ const CombatEffectsScript = preload("res://scripts/combat_effects.gd")
 const ShiftDirector = preload("res://scripts/shift_director.gd")
 const SAVE_PATH: = "user://profile.json"
 const DEMO_VERSION: = "0.16.0"
+const MAX_PLAYER_NAME_LENGTH: int = 20
 
 var city
 var player
@@ -132,6 +133,7 @@ func _ready() -> void :
 	hud.cosmetic_buy_requested.connect(_buy_cosmetic)
 	hud.cosmetic_select_requested.connect(_select_cosmetic)
 	hud.customization_closed.connect(_close_customization)
+	hud.player_name_change_requested.connect(_rename_courier)
 	hud.cheats_requested.connect(_open_cheats)
 	hud.cheat_code_requested.connect(_submit_cheat_code)
 	hud.cheats_closed.connect(_close_cheats)
@@ -172,6 +174,7 @@ func _ready() -> void :
 	add_child(combat_effects)
 	hud.ui_click_requested.connect( func() -> void : _play_sound("ui_click"))
 	_reset_shift_stats()
+	player.set_network_identity(str(profile.get("player_name", "Courier")), 0)
 	hud.show_menu(profile)
 	player.set_controls_enabled(false)
 	player.set_mouse_captured(false)
@@ -1402,7 +1405,8 @@ func _play_solo() -> void :
 	if _lan_active():
 		_leave_lan()
 	hud.set_network_mode(false, false)
-	player.set_network_identity("", 0)
+	# В одиночной смене ник виден над своим курьером.
+	player.set_network_identity(str(profile.get("player_name", "Courier")), 0)
 	_begin_shift()
 
 
@@ -1887,7 +1891,7 @@ func _return_to_main_menu() -> void :
 	_clear_remote_players()
 	city.clear_objective()
 	player.set_carrying(false)
-	player.set_network_identity("", 0)
+	player.set_network_identity(str(profile.get("player_name", "Courier")), 0)
 	_apply_profile_appearance()
 	player.reset_at(city.spawn_position)
 	player.set_view_direction(PI)
@@ -2264,3 +2268,29 @@ func _camera_heading() -> float:
 	if Vector2(forward.x, forward.z).length() < 0.001:
 		return 0.0
 	return atan2(-forward.x, -forward.z)
+
+
+## Смена ника из «Профиль / стиль». В сетевой комнате имя уже разослано Host'ом — там не меняем.
+func _rename_courier(raw_name: String) -> void:
+	if _lan_active():
+		hud.set_customization_notice("Ник меняется вне сетевой комнаты: выйдите в главное меню или впишите имя при входе в комнату.", true)
+		return
+	var cleaned: String = raw_name.replace("\n", " ").replace("\r", " ").replace("\t", " ").strip_edges()
+	while cleaned.contains("  "):
+		cleaned = cleaned.replace("  ", " ")
+	if cleaned.length() < 2 or cleaned.length() > MAX_PLAYER_NAME_LENGTH:
+		hud.set_customization_notice("Ник — от 2 до %d символов." % MAX_PLAYER_NAME_LENGTH, true)
+		return
+	if cleaned == str(profile.get("player_name", "")):
+		hud.set_customization_notice("Этот ник уже выбран.")
+		return
+	profile["player_name"] = cleaned
+	var saved: bool = _save_profile()
+	player.set_network_identity(cleaned, 0)
+	if vehicles.has(_local_vehicle_owner()):
+		vehicles[_local_vehicle_owner()].set_network_identity(cleaned, 0)
+	hud.update_customization(profile, cosmetic_defs)
+	if saved:
+		hud.set_customization_notice("Ник сохранён: %s" % cleaned)
+	else:
+		hud.set_customization_notice("Ник изменён, но профиль не удалось записать. Проверьте папку сохранений.", true)

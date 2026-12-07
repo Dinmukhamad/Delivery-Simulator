@@ -71,7 +71,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, pathlib, subprocess
-          for name, marker in [("city_layout", "CITY_LAYOUT_TESTS:"), ("city_orders", "CITY_ORDER_TESTS:"), ("gameplay_expansion", "GAMEPLAY_EXPANSION_TESTS:")]:
+          for name, marker in [("city_layout", "CITY_LAYOUT_TESTS:"), ("city_orders", "CITY_ORDER_TESTS:"), ("gameplay_expansion", "GAMEPLAY_EXPANSION_TESTS:"), ("courier_name", "COURIER_NAME_TESTS:")]:
               result = subprocess.run([os.environ["GODOT_BINARY"], "--headless", "--path", "GodotDemo", "--script", "tests/" + name + ".gd", "--", "--test-mode"], capture_output=True, text=True, timeout=180)
               output = result.stdout + result.stderr
               pathlib.Path("build-reports/" + name + "-tests.log").write_text(output)

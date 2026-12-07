@@ -16,6 +16,7 @@ signal start_requested
 signal leave_requested
 signal customization_requested
 signal customization_closed
+signal player_name_change_requested(name: String)
 signal cosmetic_select_requested(category: String, id: String)
 signal cosmetic_buy_requested(category: String, id: String)
 signal vehicle_buy_requested(vehicle_type: String)
@@ -106,6 +107,7 @@ var _results_title: Label
 var _results_summary: Label
 var _results_numbers: Label
 var _mini_map: MapView
+var _name_input: LineEdit
 var _full_map: MapView
 var _toast: Label
 var _toast_panel: PanelContainer
@@ -2220,10 +2222,40 @@ func _build_customization() -> void:
 	_customization_close = _compact_button("Назад", _request_close_customization, true)
 	_customization_close.name = "CosmeticClose"
 	header.add_child(_customization_close)
+	# Строка профиля и смена ника в одном ряду.
+	var identity_row: HBoxContainer = HBoxContainer.new()
+	identity_row.name = "CourierNameRow"
+	identity_row.add_theme_constant_override("separation", 10)
+	content.add_child(identity_row)
 	_customization_summary = _label("", 14, MUTED)
 	_customization_summary.name = "CosmeticProfileSummary"
 	_customization_summary.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	content.add_child(_customization_summary)
+	_customization_summary.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_customization_summary.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	identity_row.add_child(_customization_summary)
+	var name_caption: Label = _label("Ник", 14)
+	name_caption.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	identity_row.add_child(name_caption)
+	_name_input = LineEdit.new()
+	_name_input.name = "CourierNameInput"
+	_name_input.placeholder_text = "Ваш ник"
+	_name_input.max_length = 20
+	_name_input.custom_minimum_size = Vector2(220.0, 38.0)
+	_name_input.add_theme_color_override("font_color", INK)
+	_name_input.add_theme_color_override("font_placeholder_color", MUTED)
+	var name_box: StyleBoxFlat = _style(Color("ffffff"), 8)
+	name_box.content_margin_left = 10.0
+	name_box.content_margin_right = 10.0
+	name_box.border_color = Color("d5ddcf")
+	name_box.set_border_width_all(1)
+	_name_input.add_theme_stylebox_override("normal", name_box)
+	_name_input.add_theme_stylebox_override("focus", _focus_style())
+	_name_input.text_submitted.connect(func(value: String) -> void: player_name_change_requested.emit(value))
+	identity_row.add_child(_name_input)
+	var name_save: Button = _compact_button("Сохранить ник", func() -> void: player_name_change_requested.emit(_name_input.text), false)
+	name_save.name = "CourierNameSave"
+	name_save.custom_minimum_size.y = 38.0
+	identity_row.add_child(name_save)
 	var tabs: HBoxContainer = HBoxContainer.new()
 	tabs.name = "CosmeticTabs"
 	tabs.add_theme_constant_override("separation", 8)
@@ -2347,6 +2379,8 @@ func update_customization(profile: Dictionary, definitions: Dictionary) -> void:
 	var rebuild: bool = _customization_definitions != definitions or _cosmetic_cards.is_empty()
 	_customization_definitions = definitions.duplicate(true)
 	_customization_summary.text = "%s · уровень %d · %s ₸" % [String(profile.get("player_name", "Курьер")), int(profile.get("level", 1)), _amount(int(profile.get("money", 0)))]
+	if is_instance_valid(_name_input) and not _name_input.has_focus():
+		_name_input.text = String(profile.get("player_name", ""))
 	_menu_profile.text = _profile_line(profile)
 	if rebuild:
 		_rebuild_cosmetic_items()
@@ -2891,7 +2925,7 @@ func _hide_layers() -> void :
 
 
 func _profile_line(profile: Dictionary) -> String:
-	var summary: String = "Уровень %d   ·   %d XP   ·   %s ₸\nВсего доставок: %d" % [int(profile.get("level", 1)), int(profile.get("xp", 0)), _amount(int(profile.get("money", 0))), int(profile.get("total_deliveries", 0))]
+	var summary: String = "Курьер: %s\n" % String(profile.get("player_name", "Курьер")) + "Уровень %d   ·   %d XP   ·   %s ₸\nВсего доставок: %d" % [int(profile.get("level", 1)), int(profile.get("xp", 0)), _amount(int(profile.get("money", 0))), int(profile.get("total_deliveries", 0))]
 	var owned_names: Array[String] = []
 	for vehicle_type: String in VEHICLE_TYPES:
 		if _owns_vehicle(profile, vehicle_type):
