@@ -50,9 +50,11 @@ func get_values() -> Dictionary:
 	return _values.duplicate(true)
 
 
+## Размеры окна заданы в точках экрана (logical): на Retina окно 1280×720
+## занимает столько же места, сколько на обычном мониторе, а не четверть экрана.
 func supported_resolutions() -> Array[Vector2i]:
 	var result: Array[Vector2i] = []
-	var screen_size: = _screen_size()
+	var screen_size: = _logical_usable_size()
 	for resolution: Vector2i in RESOLUTIONS:
 		if screen_size == Vector2i.ZERO or (resolution.x <= screen_size.x and resolution.y <= screen_size.y):
 			result.append(resolution)
@@ -223,15 +225,31 @@ func _apply_runtime(values: Dictionary) -> void :
 
 	DisplayServer.window_set_mode(mode)
 	if not values["fullscreen"]:
-		var screen: = _screen_size()
-		var minimum: = Vector2i(960, 540)
-		if screen != Vector2i.ZERO:
-			minimum = Vector2i(mini(minimum.x, screen.x), mini(minimum.y, screen.y))
-		DisplayServer.window_set_min_size(minimum)
-		DisplayServer.window_set_size(size)
 		var usable: = DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+		var scale: float = _screen_scale()
+		# Точки → пиксели окна, но не больше свободной области экрана.
+		var pixels: = Vector2i(Vector2(size) * scale)
+		var minimum: = Vector2i(Vector2(960, 540) * scale)
 		if usable.size.x > 0 and usable.size.y > 0:
-			DisplayServer.window_set_position(usable.position + (usable.size - size) / 2)
+			pixels = Vector2i(mini(pixels.x, usable.size.x), mini(pixels.y, usable.size.y))
+			minimum = Vector2i(mini(minimum.x, usable.size.x), mini(minimum.y, usable.size.y))
+		DisplayServer.window_set_min_size(minimum)
+		DisplayServer.window_set_size(pixels)
+		if usable.size.x > 0 and usable.size.y > 0:
+			DisplayServer.window_set_position(usable.position + (usable.size - pixels) / 2)
+
+
+func _screen_scale() -> float:
+	if DisplayServer.get_name() == "headless":
+		return 1.0
+	return maxf(1.0, DisplayServer.screen_get_scale(DisplayServer.window_get_current_screen()))
+
+
+func _logical_usable_size() -> Vector2i:
+	if DisplayServer.get_name() == "headless":
+		return Vector2i.ZERO
+	var usable: = DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+	return Vector2i(Vector2(usable.size) / _screen_scale())
 
 
 func _screen_size() -> Vector2i:

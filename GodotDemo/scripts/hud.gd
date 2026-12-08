@@ -97,7 +97,7 @@ var _air_crosshair: AircraftCrosshair
 var _air_hit_feedback: Label
 var _air_hit_until_msec: int = 0
 var _air_hit_destroyed: bool = false
-var _orders_list: VBoxContainer
+var _orders_list: Container
 var _orders_empty: Label
 var _orders_hint: Label
 var _abandon_button: Button
@@ -107,6 +107,8 @@ var _results_title: Label
 var _results_summary: Label
 var _results_numbers: Label
 var _mini_map: MapView
+var _overlay_resize_queued: bool = false
+var _displayed_order_ids: Array[int] = []
 var _name_input: LineEdit
 var _full_map: MapView
 var _toast: Label
@@ -922,6 +924,37 @@ func _style(color: Color, radius: int = 18) -> StyleBoxFlat:
 	return style
 
 
+## Карточка с узкими отступами — плотные списки без прокрутки.
+func _compact_style(color: Color, radius: int = 14) -> StyleBoxFlat:
+	var style: StyleBoxFlat = _style(color, radius)
+	style.content_margin_left = 14.0
+	style.content_margin_right = 14.0
+	style.content_margin_top = 10.0
+	style.content_margin_bottom = 10.0
+	return style
+
+
+## Круглый номер (шаги меню, быстрый выбор заказа).
+func _number_badge(text_value: String, diameter: float = 28.0) -> PanelContainer:
+	var style: StyleBoxFlat = StyleBoxFlat.new()
+	style.bg_color = TEAL
+	var radius: int = int(diameter * 0.5)
+	style.corner_radius_top_left = radius
+	style.corner_radius_top_right = radius
+	style.corner_radius_bottom_left = radius
+	style.corner_radius_bottom_right = radius
+	var badge: PanelContainer = PanelContainer.new()
+	badge.add_theme_stylebox_override("panel", style)
+	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var label: Label = _label(text_value, int(diameter * 0.52), CREAM)
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.custom_minimum_size = Vector2(diameter, diameter)
+	badge.add_child(label)
+	return badge
+
+
 func _focus_style() -> StyleBoxFlat:
 	var style: StyleBoxFlat = _style(Color.TRANSPARENT, 12)
 	style.border_color = GOLD
@@ -1020,28 +1053,45 @@ func _scroll_overlay(panel_size: Vector2) -> Array[Control]:
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_scroll_overlays.append({"scroll": scroll, "panel": panel, "desired_size": panel_size})
+	# Высота окна следует за содержимым: прокрутка только если окно реально больше экрана.
+	panel.minimum_size_changed.connect(_queue_overlay_resize)
 	return [overlay, panel]
+
+
+func _queue_overlay_resize() -> void:
+	if _overlay_resize_queued:
+		return
+	_overlay_resize_queued = true
+	call_deferred("_run_overlay_resize")
+
+
+func _run_overlay_resize() -> void:
+	_overlay_resize_queued = false
+	_resize_scroll_overlays()
 
 
 func _resize_scroll_overlays() -> void :
 	var available: Vector2 = _root.size - Vector2(48.0, 36.0)
 	if available.x < 1.0 or available.y < 1.0:
 		available = get_viewport().get_visible_rect().size - Vector2(48.0, 36.0)
+	if is_instance_valid(_full_map):
+		# Keep the whole city visible when M opens, including on a 960 × 540 window.
+		var map_side: float = clampf(minf(available.y - 120.0, available.x - 380.0), 260.0, 640.0)
+		_full_map.custom_minimum_size = Vector2(map_side, map_side)
 	for entry: Dictionary in _scroll_overlays:
 		var desired: Vector2 = entry["desired_size"]
 		var scroll: ScrollContainer = entry["scroll"]
 		var panel: PanelContainer = entry["panel"]
-		scroll.custom_minimum_size = Vector2(minf(desired.x, maxf(320.0, available.x)), minf(desired.y, maxf(240.0, available.y)))
-		panel.custom_minimum_size.x = scroll.custom_minimum_size.x - 14.0
+		var width: float = minf(desired.x, maxf(320.0, available.x))
+		panel.custom_minimum_size.x = width - 14.0
+		var content_height: float = panel.get_combined_minimum_size().y
+		scroll.custom_minimum_size = Vector2(width, minf(maxf(content_height, 160.0), maxf(240.0, available.y)))
 	if is_instance_valid(_garage_grid):
-		_garage_grid.columns = 2 if available.x >= 570.0 else 1
+		_garage_grid.columns = 4 if available.x >= 1000.0 else (2 if available.x >= 570.0 else 1)
 	if is_instance_valid(_customization_panel):
-		_customization_panel.custom_minimum_size = Vector2(minf(940.0, maxf(320.0, available.x)), minf(600.0, maxf(320.0, available.y)))
+		_customization_panel.custom_minimum_size = Vector2(minf(1120.0, maxf(320.0, available.x)), minf(640.0, maxf(320.0, available.y)))
 		if is_instance_valid(_cosmetic_items):
-			_cosmetic_items.columns = 2 if available.x >= 790.0 else 1
-	if is_instance_valid(_full_map):
-		# Keep the whole city visible when M opens, including on a 960 × 540 window.
-		_full_map.custom_minimum_size.y = clampf(available.y - 175.0, 260.0, 600.0)
+			_cosmetic_items.columns = 3 if available.x >= 1050.0 else (2 if available.x >= 790.0 else 1)
 
 
 func _compact_button(text_value: String, callback: Callable, secondary: bool = false) -> Button:
@@ -1083,48 +1133,47 @@ func _field(parent: Node, caption: String, placeholder: String) -> LineEdit:
 
 
 func _build_menu() -> void :
-	var items: Array[Control] = _scroll_overlay(Vector2(880, 510))
+	var items: Array[Control] = _scroll_overlay(Vector2(900, 560))
 	_menu = items[0]
 	var layout: HBoxContainer = HBoxContainer.new()
-	layout.add_theme_constant_override("separation", 38)
+	layout.add_theme_constant_override("separation", 32)
 	items[1].add_child(layout)
 	var copy: VBoxContainer = _vbox(layout, 10)
-	copy.custom_minimum_size.x = 420.0
+	copy.custom_minimum_size.x = 440.0
 	copy.add_child(_label("DELIVERY / 01", 13, TEAL))
-	_spacer(copy, 8.0)
-	copy.add_child(_label("Delivery\nSimulator", 48))
-	var subtitle: Label = _label("Маленький город. Большая карьера.", 19, MUTED)
-	copy.add_child(subtitle)
-	copy.add_child(_label("Демоверсия · Solo / LAN", 13, TEAL))
-	_spacer(copy, 10.0)
+	copy.add_child(_label("Delivery Simulator", 40))
+	copy.add_child(_label("Маленький город. Большая карьера.", 18, MUTED))
+	_spacer(copy, 4.0)
 	_menu_profile = _label("", 15, MUTED)
 	_menu_profile.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	copy.add_child(_menu_profile)
 	_spacer(copy, 6.0)
-	copy.add_child(_compact_button("Начать смену", func() -> void : play_requested.emit()))
-	var actions: HBoxContainer = HBoxContainer.new()
+	var play: Button = _compact_button("Начать смену", func() -> void : play_requested.emit())
+	play.custom_minimum_size.y = 54.0
+	play.add_theme_font_size_override("font_size", 20)
+	copy.add_child(play)
+	# Остальные действия — сетка 2×2 одинаковых кнопок, всё видно без прокрутки.
+	var actions: GridContainer = GridContainer.new()
+	actions.columns = 2
+	actions.add_theme_constant_override("h_separation", 10)
+	actions.add_theme_constant_override("v_separation", 10)
 	copy.add_child(actions)
 	var multiplayer_button: Button = _compact_button("Мультиплеер / LAN", func() -> void : multiplayer_requested.emit(), true)
-	multiplayer_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	actions.add_child(multiplayer_button)
-	actions.add_child(_compact_button("Выйти", func() -> void : quit_requested.emit(), true))
-	var profile_actions: HBoxContainer = HBoxContainer.new()
-	profile_actions.add_theme_constant_override("separation", 10)
-	copy.add_child(profile_actions)
-	var style_button: Button = _compact_button("Профиль / стиль", func() -> void: customization_requested.emit(), true)
+	var style_button: Button = _compact_button("Профиль, ник, стиль", func() -> void: customization_requested.emit(), true)
 	style_button.name = "OpenCustomizationMenu"
-	style_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	profile_actions.add_child(style_button)
 	_menu_settings = _compact_button("Настройки", func() -> void : settings_requested.emit(), true)
-	_menu_settings.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	profile_actions.add_child(_menu_settings)
+	var quit_button: Button = _compact_button("Выйти", func() -> void : quit_requested.emit(), true)
+	for button: Button in [multiplayer_button, style_button, _menu_settings, quit_button]:
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.custom_minimum_size.y = 46.0
+		actions.add_child(button)
 	var side: PanelContainer = _card(layout, PAPER)
-	side.custom_minimum_size.x = 340.0
+	side.custom_minimum_size.x = 360.0
 	var info: VBoxContainer = _vbox(side, 12)
 	var side_header: HBoxContainer = HBoxContainer.new()
 	side_header.add_theme_constant_override("separation", 10)
 	info.add_child(side_header)
-	var side_title: Label = _label("СМЕНА КУРЬЕРА", 12, MUTED)
+	var side_title: Label = _label("КАК ИГРАТЬ", 13, MUTED)
 	side_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	side_header.add_child(side_title)
 	var cheats_button: Button = _compact_button("Чит-коды", func() -> void: cheats_requested.emit(), true)
@@ -1132,17 +1181,21 @@ func _build_menu() -> void :
 	cheats_button.custom_minimum_size.y = 36.0
 	cheats_button.tooltip_text = "Чит-коды · F2 (на Mac — Fn + F2)"
 	side_header.add_child(cheats_button)
-	var map_preview: MapView = MapView.new()
-	map_preview.custom_minimum_size = Vector2(290, 180)
-	map_preview.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	map_preview.update_positions(Vector3(-55, 0, 55), Vector3(30, 0, -25))
-	info.add_child(map_preview)
-	info.add_child(_label("01  Выберите заказ", 17))
-	info.add_child(_label("02  Заберите посылку", 17))
-	info.add_child(_label("03  Доставьте и заработайте", 17))
-	var note: Label = _label("Прогресс сохраняется автоматически.\nWASD — движение · мышь — камера\nE — гараж · F — сесть / выйти", 13, MUTED)
-	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	info.add_child(note)
+	for step: Array in [["1", "Выберите заказ", "Tab — доска заказов, цифры 1–6 — быстрый выбор"], ["2", "Заберите посылку", "Идите по линии маршрута, E у жёлтой метки"], ["3", "Доставьте клиенту", "Быстро и аккуратно — больше звёзд и чаевых"]]:
+		var row: HBoxContainer = HBoxContainer.new()
+		row.add_theme_constant_override("separation", 12)
+		info.add_child(row)
+		row.add_child(_number_badge(String(step[0]), 34.0))
+		var texts: VBoxContainer = _vbox(row, 1)
+		texts.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		texts.add_child(_label(String(step[1]), 17))
+		var hint: Label = _label(String(step[2]), 13, MUTED)
+		hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		texts.add_child(hint)
+	var keys: Label = _label("WASD — движение · мышь — камера · Shift — бег\nE — действие и гараж · F — транспорт · M — карта · Esc — пауза", 13, MUTED)
+	keys.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	info.add_child(keys)
+	info.add_child(_label("Прогресс сохраняется автоматически.", 13, TEAL))
 
 
 func _build_lan_menu() -> void :
@@ -1958,14 +2011,18 @@ func _request_next_shift() -> void :
 
 
 func _build_orders() -> void :
-	var items: Array[Control] = _scroll_overlay(Vector2(800, 660))
+	var items: Array[Control] = _scroll_overlay(Vector2(1100, 690))
 	_orders = items[0]
 	var content: VBoxContainer = _vbox(items[1], 10)
 	var header: HBoxContainer = HBoxContainer.new()
+	header.add_theme_constant_override("separation", 14)
 	content.add_child(header)
 	var title: Label = _label("Доска заказов", 28)
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	header.add_child(title)
+	var keys: Label = _label("1–6 — принять · Tab / Esc — закрыть", 13, MUTED)
+	keys.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	header.add_child(keys)
 	header.add_child(_button("Закрыть", _close_modal, true))
 	_orders_hint = _label("Выберите маршрут и отправляйтесь к точке получения.", 14, MUTED)
 	_orders_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -1979,14 +2036,14 @@ func _build_orders() -> void :
 	_handoff_panel = _card(content, PAPER)
 	_handoff_rows = _vbox(_handoff_panel, 8)
 	_handoff_panel.hide()
-	var scroll: ScrollContainer = ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(0, 260)
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	content.add_child(scroll)
-	_orders_list = _vbox(scroll, 9)
-	_orders_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	# Сетка из двух колонок: все шесть заказов видны сразу, без прокрутки.
+	var grid: GridContainer = GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 10)
+	grid.add_theme_constant_override("v_separation", 10)
+	grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	content.add_child(grid)
+	_orders_list = grid
 	_orders_empty = _label("Сейчас доступных заказов нет.", 17, MUTED)
 	_orders_list.add_child(_orders_empty)
 	_abandon_button = _button("Отказаться от активного заказа", func() -> void : abandon_requested.emit(), true)
@@ -1994,8 +2051,13 @@ func _build_orders() -> void :
 	_abandon_button.hide()
 
 
+## Номер на карточке (1–6) → id заказа; -1, если такой карточки нет.
+func order_id_for_slot(slot: int) -> int:
+	return _displayed_order_ids[slot] if slot >= 0 and slot < _displayed_order_ids.size() else -1
+
+
 func _build_map() -> void :
-	var items: Array[Control] = _scroll_overlay(Vector2(820, 760))
+	var items: Array[Control] = _scroll_overlay(Vector2(1180, 720))
 	_map = items[0]
 	var content: VBoxContainer = _vbox(items[1], 10)
 	var header: HBoxContainer = HBoxContainer.new()
@@ -2004,24 +2066,31 @@ func _build_map() -> void :
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	header.add_child(title)
 	header.add_child(_button("Закрыть", _close_modal, true))
+	# Карта слева во всю высоту, пояснения справа — без прокрутки.
+	var body: HBoxContainer = HBoxContainer.new()
+	body.add_theme_constant_override("separation", 18)
+	content.add_child(body)
 	_full_map = MapView.new()
 	_full_map.large = true
-	_full_map.custom_minimum_size = Vector2(740, 560)
+	_full_map.custom_minimum_size = Vector2(560, 560)
 	_full_map.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	content.add_child(_full_map)
-	_map_event_label = _label("▲ Вы · жёлтая метка — получение · бирюзовая — доставка · домик — гараж · круг «?» — адрес по подсказке · пунктир — пешком · M — закрыть\nМини-карта поворачивается по направлению движения; здесь — весь город, север сверху.", 12, MUTED)
+	body.add_child(_full_map)
+	var side: VBoxContainer = _vbox(body, 12)
+	side.custom_minimum_size.x = 300.0
+	side.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_map_route_label = _label("", 16, TEAL)
+	_map_route_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	side.add_child(_map_route_label)
+	_map_event_label = _label("▲ Вы · жёлтая метка — получение · бирюзовая — доставка · домик — гараж · круг «?» — адрес по подсказке · пунктир — пешком · M — закрыть\nМини-карта поворачивается по направлению движения; здесь — весь город, север сверху.", 13, MUTED)
 	_map_event_label.name = "DistrictEventMapLegend"
 	_map_event_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	content.add_child(_map_event_label)
-	_map_route_label = _label("", 13, TEAL)
-	_map_route_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	content.add_child(_map_route_label)
+	side.add_child(_map_event_label)
 
 
 func _build_garage() -> void :
-	var items: Array[Control] = _scroll_overlay(Vector2(940, 610))
+	var items: Array[Control] = _scroll_overlay(Vector2(1120, 640))
 	_garage = items[0]
-	var content: VBoxContainer = _vbox(items[1], 12)
+	var content: VBoxContainer = _vbox(items[1], 10)
 	content.add_child(_label("DELIVERY / ГАРАЖ", 12, TEAL))
 	var header: HBoxContainer = HBoxContainer.new()
 	header.add_theme_constant_override("separation", 12)
@@ -2037,11 +2106,11 @@ func _build_garage() -> void :
 	_garage_profile.add_theme_constant_override("line_spacing", 3)
 	_garage_profile.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	content.add_child(_garage_profile)
-	var fleet_hint: Label = _label("Четыре вида транспорта · самолёт открывается на уровне 8. Прокрутите список, чтобы увидеть все варианты.", 13, TEAL)
+	var fleet_hint: Label = _label("Четыре вида транспорта · самолёт открывается на уровне 8.", 13, TEAL)
 	fleet_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	content.add_child(fleet_hint)
 	_garage_grid = GridContainer.new()
-	_garage_grid.columns = 2
+	_garage_grid.columns = 4
 	_garage_grid.add_theme_constant_override("h_separation", 12)
 	_garage_grid.add_theme_constant_override("v_separation", 12)
 	_garage_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -2071,16 +2140,17 @@ func _build_garage() -> void :
 
 func _build_vehicle_card(vehicle_type: String) -> void :
 	var card: PanelContainer = _card(_garage_grid, PAPER)
+	card.add_theme_stylebox_override("panel", _compact_style(PAPER))
 	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var content: VBoxContainer = _vbox(card, 7)
+	var content: VBoxContainer = _vbox(card, 6)
 	var category: Label = _label("", 11, TEAL)
 	content.add_child(category)
-	var name_label: Label = _label(_vehicle_name(vehicle_type), 23)
+	var name_label: Label = _label(_vehicle_name(vehicle_type), 20)
 	name_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	content.add_child(name_label)
 	var illustration: VehicleIllustration = VehicleIllustration.new()
 	illustration.vehicle_type = vehicle_type
-	illustration.custom_minimum_size = Vector2(180.0, 118.0)
+	illustration.custom_minimum_size = Vector2(160.0, 86.0)
 	illustration.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	illustration.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	content.add_child(illustration)
@@ -2089,7 +2159,7 @@ func _build_vehicle_card(vehicle_type: String) -> void :
 	content.add_child(specs)
 	var description: Label = _label(String(VEHICLE_DESCRIPTIONS.get(vehicle_type, "")), 13, MUTED)
 	description.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	description.custom_minimum_size.y = 43.0
+	description.custom_minimum_size.y = 54.0
 	content.add_child(description)
 	var status: Label = _label("", 14, TEAL)
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -2134,7 +2204,8 @@ func update_garage(profile: Dictionary, definitions: Dictionary) -> void :
 	_garage_last_definitions = definitions.duplicate(true)
 	var level: int = int(profile.get("level", 1))
 	var money: int = int(profile.get("money", 0))
-	_garage_profile.text = _profile_line(profile)
+	# Одна строка вместо пяти: карточкам транспорта нужно место.
+	_garage_profile.text = "%s · уровень %d · %s ₸" % [String(profile.get("player_name", "Курьер")), level, _amount(money)]
 	for vehicle_type: String in VEHICLE_TYPES:
 		var definition: Dictionary = definitions.get(vehicle_type, {})
 		var card: Dictionary = _garage_cards[vehicle_type]
@@ -2179,7 +2250,7 @@ func update_garage(profile: Dictionary, definitions: Dictionary) -> void :
 			status.text = "Не хватает %s ₸" % _amount(price - money)
 		else:
 			status.text = "Можно купить"
-		var card_style: StyleBoxFlat = _style(Color("e0ece0") if selected else PAPER)
+		var card_style: StyleBoxFlat = _compact_style(Color("e0ece0") if selected else PAPER)
 		if selected:
 			card_style.border_color = TEAL
 			card_style.set_border_width_all(2)
@@ -2207,7 +2278,7 @@ func _vehicle_name(vehicle_type: String, definition: Dictionary = {}) -> String:
 
 
 func _build_customization() -> void:
-	var items: Array[Control] = _overlay(Vector2(940.0, 600.0))
+	var items: Array[Control] = _overlay(Vector2(1120.0, 640.0))
 	_customization = items[0]
 	_customization.name = "CosmeticCustomization"
 	_customization_panel = items[1]
@@ -2676,7 +2747,7 @@ func _build_settings() -> void :
 	graphics.add_child(display_choices)
 	var resolution_column: VBoxContainer = _vbox(display_choices, 6)
 	resolution_column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_settings_option(resolution_column, "Разрешение окна", "resolution", [])
+	_settings_option(resolution_column, "Размер окна", "resolution", [])
 	var quality_column: VBoxContainer = _vbox(display_choices, 6)
 	quality_column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_settings_option(quality_column, "Качество графики", "quality", ["Низкое", "Среднее", "Высокое"])
@@ -3111,6 +3182,7 @@ func show_results(stats: Dictionary, leaderboard: Array = []) -> void :
 func set_orders(orders: Array[Dictionary]) -> void :
 	_accept_buttons.clear()
 	_event_order_badges.clear()
+	_displayed_order_ids.clear()
 	for child: Node in _orders_list.get_children():
 		_orders_list.remove_child(child)
 		child.queue_free()
@@ -3125,23 +3197,29 @@ func set_orders(orders: Array[Dictionary]) -> void :
 	for order: Dictionary in orders:
 		if String(order.get("event_id", "")).is_empty() or not bool(order.get("event_bonus_available", false)):
 			displayed.append(order)
-	for order: Dictionary in displayed:
+	for slot: int in displayed.size():
+		var order: Dictionary = displayed[slot]
+		var id: int = int(order.get("id", 0))
+		_displayed_order_ids.append(id)
 		var event_id: String = String(order.get("event_id", ""))
 		var card: PanelContainer = _card(_orders_list, EVENT_PAPER if not event_id.is_empty() else PAPER)
+		card.add_theme_stylebox_override("panel", _compact_style(EVENT_PAPER if not event_id.is_empty() else PAPER))
 		card.set_meta("district_event_id", event_id)
 		card.mouse_filter = Control.MOUSE_FILTER_PASS
-		var row: HBoxContainer = HBoxContainer.new()
-		row.add_theme_constant_override("separation", 20)
-		card.add_child(row)
-		var details: VBoxContainer = _vbox(row, 3)
-		details.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var details: VBoxContainer = _vbox(card, 4)
 		var expansion: Dictionary = order.get("expansion", {})
 		var mystery: bool = (expansion.get("modifiers", []) as Array).has("mystery")
-		var title_text: String = "%s → адрес по подсказке" % String(order.get("pickup_name", "")) if mystery else String(order.get("title", "Доставка"))
-		var card_title: Label = _label(title_text, 17)
+		# Шапка: номер для быстрого выбора и маршрут.
+		var head: HBoxContainer = HBoxContainer.new()
+		head.add_theme_constant_override("separation", 10)
+		details.add_child(head)
+		head.add_child(_number_badge(str(slot + 1), 26.0))
+		var title_text: String = "%s → адрес по подсказке" % String(order.get("pickup_name", "")) if mystery else "%s → %s" % [String(order.get("pickup_name", "")), String(order.get("delivery_name", ""))]
+		var card_title: Label = _label(title_text, 16)
 		card_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		card_title.custom_minimum_size.x = 180.0
-		details.add_child(card_title)
+		card_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		head.add_child(card_title)
 		if not event_id.is_empty():
 			var badge: Label = _label("", 12, EVENT_ORANGE)
 			badge.name = "DistrictEventBadge"
@@ -3155,43 +3233,41 @@ func set_orders(orders: Array[Dictionary]) -> void :
 			var client_line: Label = _label(String(expansion.get("board_line", "")), 13, EVENT_ORANGE if has_modifiers else TEAL)
 			client_line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 			details.add_child(client_line)
-		var route: Label = _label("%s → %s" % [String(order.get("pickup_name", "")), "???" if mystery else String(order.get("delivery_name", ""))], 13, MUTED)
-		route.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		details.add_child(route)
-		var district_route: String = String(order.get("district_route", ""))
-		if not district_route.is_empty():
-			var district_hint: Label = _label(district_route, 12, MUTED)
-			district_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			details.add_child(district_hint)
-		if String(order.get("route_band", "")) == "regional":
-			details.add_child(_label("Между районами · удобно на транспорте", 12, TEAL))
-		details.add_child(_label("%s · %d м · %d XP" % [String(order.get("type_name", "Обычная")), int(order.get("distance", 0)), int(order.get("xp", 0))], 12, TEAL))
-		var action: VBoxContainer = _vbox(row, 4)
 		var fragile: bool = String(order.get("type", "")) == "fragile"
 		var base_reward: int = maxi(0, int(order.get("reward", 0)))
 		var quality_bonus: int = maxi(0, int(order.get("quality_bonus", 0))) if fragile else 0
-		var reward_text: String = "до %s ₸" % _amount(base_reward + quality_bonus) if fragile else "%s ₸" % _amount(base_reward)
-		var reward: Label = _label(reward_text, 20)
-		reward.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		action.add_child(reward)
-		if fragile:
-			var bonus_hint: Label = _label("Качество: до +%s ₸" % _amount(quality_bonus), 12, MUTED)
-			bonus_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-			action.add_child(bonus_hint)
+		var reward: Label = _label("до %s ₸" % _amount(base_reward + quality_bonus) if fragile else "%s ₸" % _amount(base_reward), 20)
+		reward.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		head.add_child(reward)
+		var facts: Array[String] = [String(order.get("type_name", "Обычная")), "%d м" % int(order.get("distance", 0)), "%d XP" % int(order.get("xp", 0))]
+		var district_route: String = String(order.get("district_route", ""))
+		if not district_route.is_empty():
+			facts.append(district_route)
 		var preview: int = int(expansion.get("reward_preview", 0))
 		if preview > base_reward:
-			var preview_hint: Label = _label("С бонусами до %s ₸" % _amount(preview), 12, TEAL)
-			preview_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-			action.add_child(preview_hint)
+			facts.append("с бонусами до %s ₸" % _amount(preview))
+		elif fragile:
+			facts.append("качество до +%s ₸" % _amount(quality_bonus))
+		if String(order.get("route_band", "")) == "regional":
+			facts.append("удобно на транспорте")
+		# Низ карточки: детали слева, кнопка справа — в одну строку.
+		var footer: HBoxContainer = HBoxContainer.new()
+		footer.add_theme_constant_override("separation", 10)
+		details.add_child(footer)
+		var facts_label: Label = _label(" · ".join(facts), 12, MUTED)
+		facts_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		facts_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		facts_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		footer.add_child(facts_label)
 		var locked: bool = bool(order.get("locked", false))
-		var id: int = int(order.get("id", 0))
 		var required_level: int = maxi(1, int(order.get("required_level", 1)))
 		var button: Button = _button("Уровень %d" % required_level if locked else "Принять", func() -> void : order_requested.emit(id))
-		button.custom_minimum_size = Vector2(125, 40)
+		button.custom_minimum_size = Vector2(112, 38)
+		button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		button.set_meta("level_locked", locked)
 		button.disabled = locked or _has_active_order
 		_accept_buttons.append(button)
-		action.add_child(button)
+		footer.add_child(button)
 	_update_event_order_badges(_last_data.get("district_event", {}))
 
 

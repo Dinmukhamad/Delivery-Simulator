@@ -262,6 +262,12 @@ func _input(event: InputEvent) -> void :
 			# LineEdit retains text/Enter events; player and vehicle controls
 			# remain disabled until the dialog has closed.
 			return
+		elif state == "playing" and modal == "orders" and key >= KEY_1 and key <= KEY_9:
+			# Быстрый выбор: цифра на карточке заказа.
+			var slot_order: int = hud.order_id_for_slot(key - KEY_1)
+			if slot_order > 0:
+				_accept_order(slot_order)
+			get_viewport().set_input_as_handled()
 		elif state == "playing" and key == KEY_TAB:
 			if modal == "orders":
 				_close_modal()
