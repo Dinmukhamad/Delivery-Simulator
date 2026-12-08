@@ -1,5 +1,9 @@
 # Delivery Simulator
 
+> **По-русски:** 📦 [Руководство игрока](docs/GAME_GUIDE.md) — управление, заказы, транспорт, уровни, клиенты и серии, игра по сети.
+> 🍏 [Запуск на Mac](docs/MAC_LAUNCH.md) — готовая сборка, запуск из исходников, первое открытие на macOS 15+, сохранения и частые проблемы.
+> Новые механики одиночной смены — [docs/GAMEPLAY_EXPANSION.md](docs/GAMEPLAY_EXPANSION.md).
+
 Editable Godot demo **0.16.0**. Open `GodotDemo/project.godot` with Godot 4.6.3.
 
 **Air combat:** each courier can buy their own airplane and fight LAN friends. Hold **left mouse** above 2 metres to fire forward along the aircraft heading. Align altitude with the target: four hits remove its 100 HP. Host validates hits and buildings block shots. The shot-down courier returns safely to the Garage, keeps career progress and can call the owned plane again for free. Tracers, damage smoke, a brief falling wreck, HP and session kills/losses show the result. [Controls, full code and testing](docs/AIR_COMBAT.md).
