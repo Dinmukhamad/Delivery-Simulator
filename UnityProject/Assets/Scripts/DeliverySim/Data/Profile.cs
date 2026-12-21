@@ -145,47 +145,59 @@ namespace DeliverySim
                     File.Move(path, corrupt);
                     return result;
                 }
-                result.Money = Number(parsed, "money", ref notice);
-                result.Xp = Number(parsed, "xp", ref notice);
-                result.TotalDeliveries = Number(parsed, "total_deliveries", ref notice);
-                result.ExpressDeliveries = Number(parsed, "express_deliveries", ref notice);
-                result.TotalMoneyEarned = Number(parsed, "total_money_earned", ref notice);
-                result.BestShift = Number(parsed, "best_shift", ref notice);
-                if (Cfg.Get(parsed, "player_name") is string)
-                {
-                    result.PlayerName = Profile.CleanName((string)parsed["player_name"]);
-                }
-                result.Level = Profile.LevelForXp(result.Xp, levelStep);
-                result.Rank = Profile.RankForLevel(result.Level);
-                foreach (string vehicle in Cfg.Strings(parsed, "owned_vehicles"))
-                {
-                    if (Array.IndexOf(VehicleCatalog.SupportedIds, vehicle) >= 0 && !result.OwnedVehicles.Contains(vehicle))
-                    {
-                        result.OwnedVehicles.Add(vehicle);
-                    }
-                }
-                string selected = Cfg.S(parsed, "selected_vehicle", "");
-                result.SelectedVehicle = result.OwnedVehicles.Contains(selected) ? selected : "";
-                var appearance = Cfg.D(parsed, "appearance");
-                result.Appearance = new Appearance
-                {
-                    Outfit = Cfg.S(appearance, "outfit", "classic_blue"),
-                    Backpack = Cfg.S(appearance, "backpack", "classic"),
-                    VehiclePaint = Cfg.S(appearance, "vehicle_paint", "factory"),
-                };
-                result.OwnedCosmetics = Cfg.Strings(parsed, "owned_cosmetics");
-                CosmeticCatalog.SanitizeProfile(result);
-                var expansion = Cfg.Get(parsed, "expansion") as Dictionary<string, object>;
-                if (expansion != null)
-                {
-                    result.Expansion = expansion;
-                }
+                result = FromDictionary(parsed, levelStep, ref notice, true);
             }
             catch (Exception error)
             {
                 Debug.LogWarning("DeliverySim: profile load failed: " + error.Message);
                 notice = "Не удалось прочитать профиль. Создан временный новый профиль.";
                 return new Profile();
+            }
+            return result;
+        }
+
+        /// <summary>Разбирает профиль из словаря (файл или сеть). Сетевая версия не принимает данные расширения.</summary>
+        public static Profile FromDictionary(Dictionary<string, object> parsed, int levelStep, ref string notice, bool keepExpansion)
+        {
+            var result = new Profile();
+            if (parsed == null)
+            {
+                return result;
+            }
+            result.Money = Number(parsed, "money", ref notice);
+            result.Xp = Number(parsed, "xp", ref notice);
+            result.TotalDeliveries = Number(parsed, "total_deliveries", ref notice);
+            result.ExpressDeliveries = Number(parsed, "express_deliveries", ref notice);
+            result.TotalMoneyEarned = Number(parsed, "total_money_earned", ref notice);
+            result.BestShift = Number(parsed, "best_shift", ref notice);
+            if (Cfg.Get(parsed, "player_name") is string)
+            {
+                result.PlayerName = Profile.CleanName((string)parsed["player_name"]);
+            }
+            result.Level = Profile.LevelForXp(result.Xp, levelStep);
+            result.Rank = Profile.RankForLevel(result.Level);
+            foreach (string vehicle in Cfg.Strings(parsed, "owned_vehicles"))
+            {
+                if (Array.IndexOf(VehicleCatalog.SupportedIds, vehicle) >= 0 && !result.OwnedVehicles.Contains(vehicle))
+                {
+                    result.OwnedVehicles.Add(vehicle);
+                }
+            }
+            string selected = Cfg.S(parsed, "selected_vehicle", "");
+            result.SelectedVehicle = result.OwnedVehicles.Contains(selected) ? selected : "";
+            var appearance = Cfg.D(parsed, "appearance");
+            result.Appearance = new Appearance
+            {
+                Outfit = Cfg.S(appearance, "outfit", "classic_blue"),
+                Backpack = Cfg.S(appearance, "backpack", "classic"),
+                VehiclePaint = Cfg.S(appearance, "vehicle_paint", "factory"),
+            };
+            result.OwnedCosmetics = Cfg.Strings(parsed, "owned_cosmetics");
+            CosmeticCatalog.SanitizeProfile(result);
+            var expansion = Cfg.Get(parsed, "expansion") as Dictionary<string, object>;
+            if (keepExpansion && expansion != null)
+            {
+                result.Expansion = expansion;
             }
             return result;
         }

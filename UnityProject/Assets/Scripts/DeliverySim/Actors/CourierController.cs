@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace DeliverySim
@@ -121,9 +122,22 @@ namespace DeliverySim
         Vector3 _spawn;
         bool _spawnInitialized;
 
+        // Сетевой (чужой) курьер: без физики и ввода, плавно догоняет позу от Host.
+        public bool IsRemote { get; private set; }
+        Vector3 _remoteTarget;
+        float _remoteTargetYaw = Mathf.PI;
+        bool _remoteGrounded = true;
+        bool _remotePoseInitialized;
+        WorldLabel _identityLabel;
+        string _identityName = "";
+
         public bool IsRiding { get { return RidingVehicle != null; } }
         public float FacingYaw { get { return _visualYaw; } }
-        public bool Grounded { get { return _body != null && _body.enabled && _body.isGrounded; } }
+        public string IdentityName { get { return _identityName; } }
+        public bool Grounded
+        {
+            get { return IsRemote ? _remoteGrounded : _body != null && _body.enabled && _body.isGrounded; }
+        }
         public Vector3 Velocity { get { return _velocity; } }
 
         public Vector3 GamePosition
@@ -146,9 +160,51 @@ namespace DeliverySim
             courier._body.skinWidth = 0.03f;
             courier.BuildCourier();
             courier.Rig = CameraRig.Create();
+            courier.BuildIdentityLabel();
             courier.UpdateRidingVisibility();
             courier.ApplyVisualRotation();
             return courier;
+        }
+
+        /// <summary>Курьер другого игрока: без коллизий, камеры и управления (порт configure_remote).</summary>
+        public static CourierController CreateRemote(Vector3 gamePosition, string displayName, int colorIndex)
+        {
+            var go = new GameObject("RemoteCourier");
+            go.layer = Layers.Player;
+            go.transform.position = GS.U(gamePosition);
+            var courier = go.AddComponent<CourierController>();
+            courier.IsRemote = true;
+            courier._body = go.AddComponent<CharacterController>();
+            courier._body.enabled = false;
+            courier.BuildCourier();
+            foreach (Collider collider in go.GetComponentsInChildren<Collider>())
+            {
+                collider.enabled = false;
+            }
+            courier.BuildIdentityLabel();
+            courier._remoteTarget = gamePosition;
+            courier._remotePoseInitialized = true;
+            courier.SetNetworkIdentity(displayName, colorIndex);
+            courier.UpdateRidingVisibility();
+            courier.ApplyVisualRotation();
+            return courier;
+        }
+
+        void BuildIdentityLabel()
+        {
+            _identityLabel = WorldLabel.Create(transform, "", transform.position + Vector3.up * 2.35f, Quaternion.identity, 0.29f, Color.white, GS.Hex("182331"), true, 0f);
+            _identityLabel.gameObject.SetActive(false);
+        }
+
+        /// <summary>Ник над курьером (и в одиночной смене, и в LAN).</summary>
+        public void SetNetworkIdentity(string displayName, int colorIndex)
+        {
+            _identityName = displayName ?? "";
+            if (_identityLabel != null)
+            {
+                _identityLabel.Text = _identityName;
+            }
+            UpdateRidingVisibility();
         }
 
         public void SetControlsEnabled(bool enabled)
@@ -199,7 +255,7 @@ namespace DeliverySim
             }
             RidingVehicle = vehicle;
             _velocity = Vector3.zero;
-            _body.enabled = vehicle == null;
+            _body.enabled = vehicle == null && !IsRemote;
             if (vehicle != null)
             {
                 vehicle.SetCarrying(IsCarrying);
@@ -211,6 +267,82 @@ namespace DeliverySim
         {
             ModelKit.SetVisible(_visual, !IsRiding);
             ModelKit.SetVisible(_parcel, IsCarrying && !IsRiding);
+            if (_identityLabel != null)
+            {
+                bool show = !IsRiding && _identityName.Length > 0;
+                if (_identityLabel.gameObject.activeSelf != show)
+                {
+                    _identityLabel.gameObject.SetActive(show);
+                }
+            }
+        }
+
+        // --- Сеть --------------------------------------------------------------------------------
+
+        /// <summary>Поза для Host. На транспорте — поза транспорта (порт get_network_pose).</summary>
+        public Dictionary<string, object> NetworkPose()
+        {
+            if (IsRiding)
+            {
+                Dictionary<string, object> vehiclePose = RidingVehicle.NetworkPose();
+                vehiclePose["carrying"] = IsCarrying;
+                return vehiclePose;
+            }
+            return new Dictionary<string, object>
+            {
+                { "position", NetCodec.Vec(GamePosition) }, { "yaw", (double)_visualYaw }, { "velocity", NetCodec.Vec(_velocity) },
+                { "grounded", Grounded }, { "carrying", IsCarrying },
+            };
+        }
+
+        public void ApplyNetworkPose(Dictionary<string, object> pose)
+        {
+            if (!IsRemote)
+            {
+                return;
+            }
+            Vector3 value;
+            if (NetCodec.TryVec(Cfg.Get(pose, "position"), out value))
+            {
+                _remoteTarget = value;
+                _remotePoseInitialized = true;
+            }
+            object yaw = Cfg.Get(pose, "yaw");
+            if (Cfg.IsNumber(yaw) && GS.Finite((float)Cfg.Num(yaw, 0)))
+            {
+                _remoteTargetYaw = (float)Cfg.Num(yaw, 0);
+            }
+            if (NetCodec.TryVec(Cfg.Get(pose, "velocity"), out value))
+            {
+                _velocity = value;
+            }
+            if (Cfg.Get(pose, "grounded") is bool)
+            {
+                _remoteGrounded = (bool)pose["grounded"];
+            }
+            if (Cfg.Get(pose, "carrying") is bool)
+            {
+                SetCarrying((bool)pose["carrying"]);
+            }
+        }
+
+        /// <summary>Поправка Host: курьер и его транспорт ставятся точно в подтверждённую точку.</summary>
+        public void CorrectNetworkPosition(Vector3 gamePosition)
+        {
+            if (!GS.Finite(gamePosition))
+            {
+                return;
+            }
+            if (IsRiding)
+            {
+                RidingVehicle.Teleport(gamePosition, RidingVehicle.Yaw);
+            }
+            Teleport(gamePosition);
+            if (IsRemote)
+            {
+                _remoteTarget = gamePosition;
+                _remotePoseInitialized = true;
+            }
         }
 
         public void SetSensitivity(float multiplier)
@@ -229,6 +361,7 @@ namespace DeliverySim
             {
                 Rig.Yaw = yaw;
             }
+            _remoteTargetYaw = yaw;
             _visualYaw = yaw;
             ApplyVisualRotation();
         }
@@ -259,7 +392,7 @@ namespace DeliverySim
         void Update()
         {
             float delta = Mathf.Min(Time.deltaTime, 0.05f);
-            if (RidingVehicle == null && !_body.enabled)
+            if (RidingVehicle == null && !_body.enabled && !IsRemote)
             {
                 _body.enabled = true;
             }
@@ -268,6 +401,18 @@ namespace DeliverySim
                 // Курьер повторяет полную позу транспорта, без гравитации и анимации ног.
                 transform.position = RidingVehicle.transform.position;
                 _velocity = RidingVehicle.GameVelocity;
+                return;
+            }
+            if (IsRemote)
+            {
+                if (!_remotePoseInitialized)
+                {
+                    _remoteTarget = GamePosition;
+                    _remotePoseInitialized = true;
+                }
+                transform.position = Vector3.Lerp(transform.position, GS.U(_remoteTarget), 1f - Mathf.Exp(-18f * delta));
+                _visualYaw = GS.LerpAngle(_visualYaw, _remoteTargetYaw, 1f - Mathf.Exp(-14f * delta));
+                Animate(delta, new Vector2(_velocity.x, _velocity.z).magnitude > WalkSpeed + 0.1f);
                 return;
             }
             if (!_spawnInitialized)
@@ -329,16 +474,16 @@ namespace DeliverySim
 
         void LateUpdate()
         {
-            if (Rig == null)
-            {
-                return;
-            }
-            float delta = Mathf.Min(Time.deltaTime, 0.05f);
             if (IsRiding)
             {
                 // Транспорт мог сдвинуться после курьера в этом кадре.
                 transform.position = RidingVehicle.transform.position;
             }
+            if (Rig == null)
+            {
+                return;
+            }
+            float delta = Mathf.Min(Time.deltaTime, 0.05f);
             float targetDistance = 4.5f;
             float targetHeight = 1.5f;
             bool aircraft = false;
@@ -384,7 +529,7 @@ namespace DeliverySim
         void Animate(float delta, bool running)
         {
             float horizontal = new Vector2(_velocity.x, _velocity.z).magnitude;
-            bool walking = horizontal > 0.1f && _body.isGrounded;
+            bool walking = horizontal > 0.1f && Grounded;
             float stride = 0f;
             float swing = 0f;
             if (walking)

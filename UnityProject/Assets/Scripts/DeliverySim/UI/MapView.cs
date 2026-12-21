@@ -9,6 +9,8 @@ namespace DeliverySim
     /// </summary>
     public sealed class MapView
     {
+        static readonly Color[] PeerColors = { GS.Hex("e88062"), GS.Hex("658ed1"), GS.Hex("ae78b3"), GS.Hex("82a962") };
+
         const float MiniSpan = 200f;
         const float FuzzyRadius = 45f;
         static readonly Color PaperColor = GS.Hex("fffaf0");
@@ -484,6 +486,29 @@ namespace DeliverySim
                 if (model.HasTarget)
                 {
                     DrawTarget();
+                }
+                foreach (OtherPlayer peer in model.OtherPlayers)
+                {
+                    if (!peer.Connected || !Visible(peer.Position))
+                    {
+                        continue;
+                    }
+                    Vector2 point = ScreenPoint(peer.Position);
+                    Color color = PeerColors[GS.PosMod(peer.Id, PeerColors.Length)];
+                    float peerYaw = peer.Yaw - Angle;
+                    if (peer.ActiveVehicle == "airplane")
+                    {
+                        AirplaneMarker(point, peerYaw, Large ? 7f : 5f, PaperColor);
+                        AirplaneMarker(point, peerYaw, Large ? 5f : 3.5f, color);
+                    }
+                    else
+                    {
+                        CourierMarker(point, peerYaw, Large ? 5.5f : 4f, color);
+                    }
+                    if (Large)
+                    {
+                        Caption(point + new Vector2(0f, 14f), peer.Name.Length > 16 ? peer.Name.Substring(0, 16) : peer.Name, InkColor);
+                    }
                 }
                 Vector2 player = ScreenPoint(model.PlayerPosition);
                 float yaw = model.PlayerYaw - Angle;

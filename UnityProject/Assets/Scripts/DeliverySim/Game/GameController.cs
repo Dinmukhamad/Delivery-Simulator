@@ -13,8 +13,23 @@ namespace DeliverySim
         public float TimeUsed;
         public int EventDeliveries;
         public long EventBonusMoney;
+        public long TeamBonusMoney;
+        public long TeamBonusXp;
+        public int AirKills;
+        public int AirLosses;
         public List<string> ExpansionLines = new List<string>();
         public DistrictEventRules.Snapshot DistrictEvent;
+    }
+
+    /// <summary>Другой курьер на карте (LAN).</summary>
+    public sealed class OtherPlayer
+    {
+        public int Id;
+        public string Name = "Courier";
+        public Vector3 Position;
+        public float Yaw;
+        public string ActiveVehicle = "walking";
+        public bool Connected = true;
     }
 
     /// <summary>Всё, что показывает игровой HUD (порт словаря из _update_hud в main.gd).</summary>
@@ -48,12 +63,25 @@ namespace DeliverySim
         public bool AimVisible;
         public Vector2 AimScreen;
         public bool CanFire;
+        public readonly List<OtherPlayer> OtherPlayers = new List<OtherPlayer>();
+        public int VehicleHealth = AircraftCombat.MaxHealth;
+        public int AirKills;
+        public int AirLosses;
+        public List<HandoffCandidate> HandoffCandidates = new List<HandoffCandidate>();
+    }
+
+    public sealed class HandoffCandidate
+    {
+        public int Id;
+        public string Name;
     }
 
     /// <summary>Главный сценарий игры — порт одиночного режима main.gd: смена, заказы, транспорт, гараж, стиль, читы, настройки.</summary>
-    public sealed class GameController : MonoBehaviour
+    public sealed partial class GameController : MonoBehaviour
     {
         public const string Version = "0.16.0-unity";
+        /// <summary>Версия протокола LAN: Unity-сборки играют только друг с другом.</summary>
+        public const string NetworkVersion = "0.16.0-unity";
         public const int MaxPlayerNameLength = 20;
 
         public CityWorld City;
@@ -62,7 +90,7 @@ namespace DeliverySim
         public NavigationService Navigation;
         public AudioManager Audio;
         public SettingsService Settings;
-        public TracerPool Tracers;
+        public CombatEffects Tracers;
         public ShiftDirector Director = new ShiftDirector();
 
         public Profile Profile;
@@ -104,6 +132,8 @@ namespace DeliverySim
         public void Boot()
         {
             Physics.IgnoreLayerCollision(Layers.Player, Layers.Vehicle, true);
+            // Сетевая смена не должна замирать, когда окно Host не в фокусе (Godot тоже работает в фоне).
+            Application.runInBackground = true;
             Balance = GameData.Balance;
             CityOrderConfig = CityOrderRules.LoadConfig();
             EventConfig = DistrictEventRules.LoadConfig();
@@ -119,15 +149,21 @@ namespace DeliverySim
             Navigation = new NavigationService();
             Navigation.Configure(City.Layout);
             Player = CourierController.Create(City.SpawnPosition);
+            Player.SetNetworkIdentity(Profile.PlayerName, 0);
+            if (Player.Rig != null && Player.Rig.Camera != null)
+            {
+                Player.Rig.Camera.cullingMask &= ~(1 << Layers.Preview);
+            }
             ApplyProfileAppearance();
             Player.SetViewDirection(Mathf.PI);
             Audio = AudioManager.Create();
             Settings = new SettingsService();
             Settings.Initialize(City.Sun, Player, Audio);
-            Tracers = TracerPool.Create();
+            Tracers = CombatEffects.Create();
             Hud = gameObject.AddComponent<Hud>();
             Hud.Game = this;
             Hud.SetMapLayout(City.Layout);
+            BindLanEvents();
             ResetShiftStats();
             Player.SetControlsEnabled(false);
             Player.SetMouseCaptured(false);
@@ -155,6 +191,19 @@ namespace DeliverySim
                 Hud.ReloadSettingsDraft();
             }
             Audio.SetContext(State == "playing" && Modal.Length == 0, State == "paused", Player, Player.RidingVehicle);
+            if (LanActive)
+            {
+                PumpLan();
+                HandleKeys();
+                UpdateAircraftFire();
+                UpdateLanFrame();
+                if (State == "playing" || State == "paused")
+                {
+                    UpdateHud();
+                }
+                FlushLanState();
+                return;
+            }
             HandleKeys();
             UpdateAircraftFire();
             if (State == "playing")
@@ -190,6 +239,7 @@ namespace DeliverySim
                 if (Modal == "cheats") CloseCheats();
                 else if (Modal == "customization") CloseCustomization();
                 else if (Modal == "settings") CloseSettings();
+                else if (State == "network_menu" || State == "connecting" || State == "lobby") LeaveLanOrMainMenu();
                 else if (State == "paused") Resume();
                 else if (State == "playing")
                 {
@@ -290,19 +340,59 @@ namespace DeliverySim
             {
                 RecordBestShift();
             }
+            CloseLanOnExit();
+        }
+
+        void OnDestroy()
+        {
+            // В редакторе остановка игры не завершает потоки сети: порт 7777 нужно освободить явно.
+            CloseLanOnExit();
+        }
+
+        void CloseLanOnExit()
+        {
+            if (LanActive)
+            {
+                _closingLan = true;
+                Lan.Leave(LanHost ? "Host отключился." : "");
+            }
         }
 
         // --- Смена ---------------------------------------------------------------------------
 
         public void PlaySolo()
         {
+            if (LanActive)
+            {
+                LeaveLan();
+            }
+            MenuNotice = "";
+            // В одиночной смене ник виден над своим курьером.
+            Player.SetNetworkIdentity(Profile.PlayerName, 0);
             BeginShift();
+        }
+
+        public void LeaveLanOrMainMenu()
+        {
+            if (LanActive)
+            {
+                LeaveLan();
+            }
+            else
+            {
+                FinishReturnToMenu();
+            }
         }
 
         public void BeginShift()
         {
             DismissSettings();
             DismissCheats();
+            if (LanActive)
+            {
+                RestartLanShift();
+                return;
+            }
             if (State == "playing" || State == "paused")
             {
                 RecordBestShift();
@@ -353,6 +443,25 @@ namespace DeliverySim
 
         public DistrictEventRules.Snapshot DistrictEventView()
         {
+            if (LanActive)
+            {
+                if (NetDistrictEvent == null)
+                {
+                    return null;
+                }
+                // Предсказание клиента меняет только отображение; фазы переключает Host.
+                float elapsed = Mathf.Max(0f, Time.realtimeSinceStartup - _snapshotTime);
+                DistrictEventRules.Snapshot view = NetDistrictEvent.Clone();
+                if (view.Phase == "active")
+                {
+                    view.Remaining = Mathf.Max(0f, view.Remaining - elapsed);
+                }
+                else if (view.Phase == "waiting" || view.Phase == "cooldown")
+                {
+                    view.StartsIn = Mathf.Max(0f, view.StartsIn - elapsed);
+                }
+                return view;
+            }
             DistrictEventRules.Snapshot snapshot = DistrictEventRules.Take(_soloElapsed, State == "playing" || State == "paused", EventConfig);
             snapshot.Delivered = _soloEventDelivered;
             snapshot.BonusMoney = _soloEventBonusMoney;
@@ -361,6 +470,25 @@ namespace DeliverySim
 
         DistrictEventRules.OrderView OrderEventView()
         {
+            if (LanActive)
+            {
+                if (NetOrderEvent == null || string.IsNullOrEmpty(NetOrderEvent.Id))
+                {
+                    return null;
+                }
+                float elapsed = Mathf.Max(0f, Time.realtimeSinceStartup - _snapshotTime);
+                var view = new DistrictEventRules.OrderView
+                {
+                    Id = NetOrderEvent.Id, Name = NetOrderEvent.Name, BonusMultiplier = NetOrderEvent.BonusMultiplier,
+                    Remaining = Mathf.Max(0f, NetOrderEvent.Remaining - elapsed), BonusMoney = NetOrderEvent.BonusMoney, BonusAvailable = NetOrderEvent.BonusAvailable,
+                };
+                if (view.Remaining <= 0f)
+                {
+                    view.BonusAvailable = false;
+                    view.BonusMoney = 0;
+                }
+                return view;
+            }
             return ActiveOrder == null ? null : DistrictEventRules.View(ActiveOrder, _soloElapsed, State == "playing" || State == "paused", EventConfig);
         }
 
@@ -445,6 +573,11 @@ namespace DeliverySim
             {
                 return;
             }
+            if (LanActive)
+            {
+                Lan.RequestAction("accept", new Dictionary<string, object> { { "id", orderId } });
+                return;
+            }
             if (ActiveOrder != null)
             {
                 Hud.Notify("Сначала завершите текущий заказ или отмените его.");
@@ -527,6 +660,12 @@ namespace DeliverySim
             }
             if (!CanInteract())
             {
+                return;
+            }
+            if (LanActive)
+            {
+                Lan.SendPose(NetworkPose());
+                Lan.RequestAction("interact");
                 return;
             }
             if (ActiveOrder.State == "Accepted")
@@ -641,6 +780,14 @@ namespace DeliverySim
 
         public void AbandonOrder(bool expired = false)
         {
+            if (LanActive)
+            {
+                if (State == "playing")
+                {
+                    Lan.RequestAction("abandon");
+                }
+                return;
+            }
             if (ActiveOrder == null)
             {
                 return;
@@ -704,9 +851,13 @@ namespace DeliverySim
             {
                 m.Interaction = "E — открыть гараж";
             }
-            else if (NearOwnVehicle())
+            else
             {
-                m.Interaction = "F — сесть в свой транспорт";
+                int nearest = NearestVehicleOwner();
+                if (nearest >= 0)
+                {
+                    m.Interaction = nearest == LocalOwner ? "F — сесть в свой транспорт" : "Этот транспорт принадлежит другому курьеру";
+                }
             }
             string routeKey = ActiveOrder == null ? "" : ActiveOrder.Id + ":" + ActiveOrder.State + ":" + guidance.ToString("F1");
             m.Navigation = Navigation.Guidance(Player.GamePosition, guidance, routeKey, vehicleName);
@@ -714,6 +865,36 @@ namespace DeliverySim
             {
                 m.Distance = m.Navigation.Distance;
             }
+            List<Dictionary<string, object>> incoming;
+            Dictionary<string, object> outgoing;
+            HandoffView(out incoming, out outgoing);
+            m.HandoffCandidates = HandoffCandidates();
+            if (incoming.Count > 0 && !Player.IsRiding)
+            {
+                m.Interaction = "Tab — друг предлагает посылку · подтвердите передачу";
+            }
+            else if (m.HandoffCandidates.Count > 0)
+            {
+                m.Interaction += " · Tab — передать другу";
+            }
+            m.OtherPlayers.Clear();
+            foreach (KeyValuePair<int, CourierController> entry in RemotePlayers)
+            {
+                if (entry.Value == null)
+                {
+                    continue;
+                }
+                CourierController avatar = entry.Value;
+                m.OtherPlayers.Add(new OtherPlayer
+                {
+                    Id = entry.Key, Name = Lan.MemberName(entry.Key), Position = avatar.GamePosition,
+                    Yaw = avatar.IsRiding ? avatar.RidingVehicle.Yaw : avatar.FacingYaw,
+                    ActiveVehicle = avatar.IsRiding ? avatar.RidingVehicle.Id : "walking",
+                });
+            }
+            m.VehicleHealth = Player.IsRiding ? Player.RidingVehicle.CombatHealth : AircraftCombat.MaxHealth;
+            m.AirKills = NetAirKills;
+            m.AirLosses = NetAirLosses;
             m.PlayerYaw = Player.IsRiding ? Player.RidingVehicle.Yaw : Player.FacingYaw;
             m.MapHeading = CameraHeading();
             m.PlayerPosition = Player.GamePosition;
@@ -754,9 +935,12 @@ namespace DeliverySim
             Modal = "orders";
             SetGameplayControls(false);
             Player.SetMouseCaptured(false);
-            foreach (Order order in Orders)
+            if (!LanActive)
             {
-                DistrictEventRules.PublishOrderFields(order, _soloElapsed, State == "playing", EventConfig);
+                foreach (Order order in Orders)
+                {
+                    DistrictEventRules.PublishOrderFields(order, _soloElapsed, State == "playing", EventConfig);
+                }
             }
         }
 
@@ -843,20 +1027,38 @@ namespace DeliverySim
 
         public void ReturnToMainMenu()
         {
+            if (LanActive)
+            {
+                LeaveLan();
+                return;
+            }
             DismissSettings();
             DismissCheats();
             if (State == "playing" || State == "paused")
             {
                 RecordBestShift();
             }
+            FinishReturnToMenu();
+        }
+
+        void FinishReturnToMenu()
+        {
+            DismissSettings();
+            DismissCheats();
             State = "menu";
             Modal = "";
+            _hasLanStarted = false;
+            _lastRevision = -1;
+            LanConnecting = false;
             ActiveOrder = null;
             Navigation.Clear();
             Orders.Clear();
+            ClearNetworkViews();
             ClearVehicles();
+            ClearRemotePlayers();
             City.ClearObjective();
             Player.SetCarrying(false);
+            Player.SetNetworkIdentity(Profile.PlayerName, 0);
             ApplyProfileAppearance();
             Player.ResetAt(City.SpawnPosition);
             Player.SetViewDirection(Mathf.PI);
@@ -869,6 +1071,11 @@ namespace DeliverySim
             DismissSettings();
             DismissCheats();
             RecordBestShift();
+            if (LanActive)
+            {
+                _closingLan = true;
+                Lan.Leave(LanHost ? "Host отключился." : "");
+            }
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
 #if UNITY_EDITOR
@@ -1007,7 +1214,11 @@ namespace DeliverySim
 
         bool CanUseCheats()
         {
-            return State == "menu" || State == "playing" || State == "paused";
+            if (!LanActive)
+            {
+                return State == "menu" || State == "playing" || State == "paused";
+            }
+            return (State == "playing" || State == "paused") && Lan.Phase == "playing";
         }
 
         public void OpenCheats()
@@ -1073,6 +1284,18 @@ namespace DeliverySim
             {
                 return;
             }
+            if (LanActive)
+            {
+                if (CheatCodes.Normalize(raw).Length == 0)
+                {
+                    Hud.SetCheatNotice("Введите код длиной от 1 до 64 символов без переносов строк.", true);
+                    return;
+                }
+                Hud.SetCheatNotice("Код отправлен Host…", false);
+                // Клиент отправляет только сам код; суммы и цели Host не принимает.
+                Lan.RequestAction("cheat_code", new Dictionary<string, object> { { "code", raw ?? "" } });
+                return;
+            }
             int previousLevel = Profile.Level;
             CheatCodes.Result result = CheatCodes.Apply(Profile, raw, LevelStep);
             string message = result.Message;
@@ -1095,11 +1318,11 @@ namespace DeliverySim
 
         public bool CanEditCosmetics()
         {
-            if (State == "menu")
+            if (!LanActive && State == "menu")
             {
                 return true;
             }
-            return (State == "playing" || State == "paused") && !Player.IsRiding && NearGarage();
+            return (State == "playing" || State == "paused") && !Player.IsRiding && NearGarage() && (!LanActive || Lan.Phase == "playing");
         }
 
         public void OpenCustomization()
@@ -1145,6 +1368,11 @@ namespace DeliverySim
             {
                 return;
             }
+            if (LanActive)
+            {
+                Lan.RequestAction(purchasing ? "cosmetic_buy" : "cosmetic_select", new Dictionary<string, object> { { "category", category }, { "id", id } });
+                return;
+            }
             CosmeticCatalog.Result result = purchasing ? CosmeticCatalog.Buy(Profile, category, id) : CosmeticCatalog.Select(Profile, category, id);
             string message = result.Message;
             if (result.Changed)
@@ -1176,6 +1404,11 @@ namespace DeliverySim
 
         public void RenameCourier(string raw)
         {
+            if (LanActive)
+            {
+                Hud.SetCustomizationNotice("Ник меняется вне сетевой комнаты: выйдите в главное меню или впишите имя при входе в комнату.", true);
+                return;
+            }
             string cleaned = (raw ?? "").Replace("\n", " ").Replace("\r", " ").Replace("\t", " ").Trim();
             while (cleaned.Contains("  "))
             {
@@ -1193,6 +1426,11 @@ namespace DeliverySim
             }
             Profile.PlayerName = cleaned;
             bool saved = SaveProfile();
+            Player.SetNetworkIdentity(cleaned, 0);
+            if (Vehicle != null)
+            {
+                Vehicle.SetNetworkIdentity(cleaned);
+            }
             Hud.SetCustomizationNotice(saved ? "Ник сохранён: " + cleaned : "Ник изменён, но профиль не удалось записать. Проверьте папку сохранений.", !saved);
         }
 
@@ -1213,6 +1451,11 @@ namespace DeliverySim
         {
             if (State != "playing")
             {
+                return;
+            }
+            if (LanActive)
+            {
+                Lan.RequestAction("vehicle_buy", new Dictionary<string, object> { { "type", type } });
                 return;
             }
             VehicleDef definition;
@@ -1260,6 +1503,11 @@ namespace DeliverySim
             {
                 return;
             }
+            if (LanActive)
+            {
+                Lan.RequestAction("vehicle_spawn", new Dictionary<string, object> { { "type", type } });
+                return;
+            }
             VehicleDef definition;
             if (Player.IsRiding || !NearGarage() || !VehicleDefs.TryGetValue(type, out definition) || !Profile.OwnedVehicles.Contains(type))
             {
@@ -1295,6 +1543,7 @@ namespace DeliverySim
             {
                 Vehicle = VehicleController.Create(VehicleDefs[type], position, yaw, Profile.Appearance);
                 Vehicle.Impact += OnVehicleImpact;
+                Vehicle.SetNetworkIdentity(Profile.PlayerName);
             }
             else
             {
@@ -1308,6 +1557,18 @@ namespace DeliverySim
         {
             if (State != "playing" || Modal.Length > 0)
             {
+                return;
+            }
+            if (LanActive)
+            {
+                int requested = Player.IsRiding ? LocalOwner : NearestVehicleOwner();
+                if (requested < 0)
+                {
+                    Hud.Notify("Подойдите к своему транспорту. Его можно купить у гаража.");
+                    return;
+                }
+                Lan.SendPose(NetworkPose());
+                Lan.RequestAction("vehicle_toggle", new Dictionary<string, object> { { "owner_id", requested } });
                 return;
             }
             if (!Player.IsRiding && !NearOwnVehicle())
@@ -1390,7 +1651,7 @@ namespace DeliverySim
 
         void OnVehicleImpact(float normalSpeed)
         {
-            if (State != "playing" || Modal.Length > 0 || !Player.IsRiding || ActiveOrder == null)
+            if (LanActive || State != "playing" || Modal.Length > 0 || !Player.IsRiding || ActiveOrder == null)
             {
                 return;
             }
@@ -1421,9 +1682,18 @@ namespace DeliverySim
         {
             _fireArmed = false;
             _lastFireTime = -10f;
+            _lastShotId = 0;
+            _soloShotId = 0;
+            _generationFloor.Clear();
+            NetAirKills = 0;
+            NetAirLosses = 0;
             Tracers.Clear();
             Audio.StopGameplay();
             RemoveVehicle();
+            foreach (int owner in new List<int>(RemoteVehicles.Keys))
+            {
+                RemoveVehicleFor(owner);
+            }
         }
 
         // --- Самолёт: стрельба трассерами (одиночный режим) -----------------------------------------
@@ -1435,7 +1705,7 @@ namespace DeliverySim
                 return false;
             }
             VehicleController vehicle = Player.RidingVehicle;
-            return vehicle.IsAirplane && vehicle.ControlsEnabled && vehicle.Occupied && vehicle.GamePosition.y >= AircraftCombat.MinCombatAltitude;
+            return vehicle.IsAirplane && vehicle == Vehicle && vehicle.ControlsEnabled && vehicle.Occupied && vehicle.GamePosition.y >= AircraftCombat.MinCombatAltitude && vehicle.CombatHealth > 0;
         }
 
         void UpdateAircraftFire()
@@ -1464,6 +1734,13 @@ namespace DeliverySim
             }
             _lastFireTime = now;
             VehicleController vehicle = Player.RidingVehicle;
+            if (LanActive)
+            {
+                // Host сначала получает свежую позу. Цель, урон и направление клиент не передаёт.
+                Lan.SendPose(NetworkPose());
+                Lan.RequestAction("aircraft_fire", new Dictionary<string, object> { { "generation", vehicle.Generation } });
+                return;
+            }
             Vector3 origin = AircraftCombat.Muzzle(vehicle.GamePosition, vehicle.Yaw);
             Vector3 endpoint = origin + AircraftCombat.ShotDirection(vehicle.Yaw) * AircraftCombat.Range;
             RaycastHit hit;
@@ -1477,6 +1754,7 @@ namespace DeliverySim
                 origin = GS.G(hit.point);
                 endpoint = origin;
             }
+            _soloShotId++;
             if (Tracers.Show(origin, endpoint))
             {
                 Audio.Play("aircraft_fire");
@@ -1499,6 +1777,15 @@ namespace DeliverySim
             if (Physics.Raycast(GS.U(muzzle), GS.U(direction), out hit, distance, Layers.SolidMask, QueryTriggerInteraction.Ignore))
             {
                 distance = hit.distance;
+            }
+            // Прицел ставится на первое видимое попадание; урон всё равно проверяет Host.
+            foreach (VehicleController other in RemoteVehicles.Values)
+            {
+                if (other == null || !other.IsAirplane || !other.Occupied || other.GamePosition.y < AircraftCombat.MinCombatAltitude || other.CombatHealth <= 0)
+                {
+                    continue;
+                }
+                distance = Mathf.Min(distance, AircraftCombat.RayHitDistance(muzzle, direction, other.GamePosition, other.Yaw, other.Definition));
             }
             Vector3 point = Player.Rig.Camera.WorldToScreenPoint(GS.U(muzzle + direction * distance));
             if (point.z <= 0f)
@@ -1527,7 +1814,7 @@ namespace DeliverySim
 
         bool ExpansionOn()
         {
-            return _expansionRunning && Director != null;
+            return _expansionRunning && Director != null && !LanActive;
         }
 
         static string Lines(List<string> values)
@@ -1749,118 +2036,6 @@ namespace DeliverySim
                 text += " · тяжёлая";
             }
             return text;
-        }
-    }
-
-    /// <summary>Константы выстрела — порт aircraft_combat_rules.gd.</summary>
-    public static class AircraftCombat
-    {
-        public const float Cooldown = 0.25f;
-        public const float Range = 160f;
-        public const float MinCombatAltitude = 2f;
-        public const float MuzzleHeight = 1.25f;
-        public const float MuzzleForward = 2.8f;
-
-        public static Vector3 ShotDirection(float yaw)
-        {
-            return GS.Finite(yaw) ? new Vector3(-Mathf.Sin(yaw), 0f, -Mathf.Cos(yaw)) : Vector3.zero;
-        }
-
-        public static Vector3 Muzzle(Vector3 position, float yaw)
-        {
-            return position + Vector3.up * MuzzleHeight + ShotDirection(yaw) * MuzzleForward;
-        }
-    }
-
-    /// <summary>Трассеры, вспышка у ствола — короткие эффекты выстрела (порт combat_effects.gd, без сетевых попаданий).</summary>
-    public sealed class TracerPool : MonoBehaviour
-    {
-        sealed class Shot
-        {
-            public Transform Root;
-            public Transform Tracer;
-            public Transform Flash;
-            public float Age;
-            public bool Active;
-        }
-
-        const float Lifetime = 0.14f;
-        readonly List<Shot> _shots = new List<Shot>();
-
-        public static TracerPool Create()
-        {
-            return new GameObject("CombatEffects").AddComponent<TracerPool>();
-        }
-
-        Shot Slot()
-        {
-            foreach (Shot shot in _shots)
-            {
-                if (!shot.Active)
-                {
-                    return shot;
-                }
-            }
-            var created = new Shot();
-            created.Root = new GameObject("Shot").transform;
-            created.Root.SetParent(transform, false);
-            created.Tracer = ModelKit.Node(created.Root, "Tracer", Vector3.zero);
-            created.Tracer.gameObject.AddComponent<MeshFilter>().sharedMesh = MeshKit.Cylinder(0.5f, 0.5f, 1f, 6);
-            created.Tracer.gameObject.AddComponent<MeshRenderer>().sharedMaterial = Mats.Unlit(GS.Hex("ffd36b"));
-            created.Flash = ModelKit.Node(created.Root, "Flash", Vector3.zero);
-            created.Flash.gameObject.AddComponent<MeshFilter>().sharedMesh = MeshKit.Sphere();
-            created.Flash.gameObject.AddComponent<MeshRenderer>().sharedMaterial = Mats.Unlit(GS.Hex("fff1b8"));
-            _shots.Add(created);
-            return created;
-        }
-
-        public bool Show(Vector3 origin, Vector3 endpoint)
-        {
-            float distance = Vector3.Distance(origin, endpoint);
-            if (distance < 0.01f || distance > 250f)
-            {
-                return false;
-            }
-            Shot shot = Slot();
-            shot.Active = true;
-            shot.Age = 0f;
-            shot.Root.gameObject.SetActive(true);
-            ModelKit.PlaceTube(shot.Tracer, origin, endpoint);
-            shot.Tracer.localScale = new Vector3(0.07f, distance, 0.07f);
-            ModelKit.SetPosition(shot.Flash, origin);
-            shot.Flash.localScale = Vector3.one * 0.6f;
-            return true;
-        }
-
-        public void Clear()
-        {
-            foreach (Shot shot in _shots)
-            {
-                shot.Active = false;
-                shot.Root.gameObject.SetActive(false);
-            }
-        }
-
-        void Update()
-        {
-            foreach (Shot shot in _shots)
-            {
-                if (!shot.Active)
-                {
-                    continue;
-                }
-                shot.Age += Time.deltaTime;
-                if (shot.Age >= Lifetime)
-                {
-                    shot.Active = false;
-                    shot.Root.gameObject.SetActive(false);
-                    continue;
-                }
-                float fade = 1f - shot.Age / Lifetime;
-                shot.Flash.localScale = Vector3.one * 0.6f * fade;
-                Vector3 scale = shot.Tracer.localScale;
-                shot.Tracer.localScale = new Vector3(0.07f * fade + 0.01f, scale.y, 0.07f * fade + 0.01f);
-            }
         }
     }
 }

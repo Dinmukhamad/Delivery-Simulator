@@ -146,16 +146,72 @@ namespace DeliverySim
             public List<CityPoint> Destinations;
         }
 
+        /// <summary>Курьер, для которого подбирается заказ: профиль и позиция (порт словаря couriers из city_order_rules.gd).</summary>
+        public struct Courier
+        {
+            public Profile Profile;
+            public Vector3 Position;
+        }
+
+        sealed class CourierOption
+        {
+            public string Vehicle;
+            public int Level;
+            public Vector3 Position;
+            public float Cap;
+            public float Access;
+        }
+
         public static Order MakeOrder(int orderId, List<CityPoint> pickups, List<CityPoint> destinations, Dictionary<string, object> balance,
             Profile profile, Vector3 courierPosition, Dictionary<string, VehicleDef> definitions, Config config, bool first, bool localOnly)
+        {
+            var couriers = new List<Courier> { new Courier { Profile = profile, Position = courierPosition } };
+            return MakeOrder(orderId, pickups, destinations, balance, couriers, definitions, config, first, localOnly);
+        }
+
+        /// <summary>Заказ для нескольких курьеров (LAN): маршрут подбирается под транспорт одного из них.</summary>
+        public static Order MakeOrder(int orderId, List<CityPoint> pickups, List<CityPoint> destinations, Dictionary<string, object> balance,
+            List<Courier> couriers, Dictionary<string, VehicleDef> definitions, Config config, bool first, bool localOnly)
         {
             if (pickups.Count == 0 || destinations.Count == 0)
             {
                 return null;
             }
-            string vehicle = MobilityForProfile(profile, definitions);
-            float chosenCap = config.RouteCap[vehicle];
-            float chosenAccess = config.PickupAccess[vehicle];
+            var options = new List<CourierOption>();
+            int highestLevel = 1;
+            foreach (Courier courier in couriers)
+            {
+                if (courier.Profile == null || !GS.Finite(courier.Position))
+                {
+                    continue;
+                }
+                string mobility = MobilityForProfile(courier.Profile, definitions);
+                options.Add(new CourierOption { Vehicle = mobility, Level = courier.Profile.Level, Position = courier.Position, Cap = config.RouteCap[mobility], Access = config.PickupAccess[mobility] });
+                highestLevel = Math.Max(highestLevel, courier.Profile.Level);
+            }
+            if (options.Count == 0)
+            {
+                options.Add(new CourierOption { Vehicle = "walk", Level = 1, Position = new Vector3(-23f, 0f, 4f), Cap = config.RouteCap["walk"], Access = config.PickupAccess["walk"] });
+            }
+            var preferred = new List<CourierOption>();
+            float bestCap = localOnly ? float.PositiveInfinity : float.NegativeInfinity;
+            foreach (CourierOption candidate in options)
+            {
+                if ((localOnly && candidate.Cap < bestCap) || (!localOnly && candidate.Cap > bestCap))
+                {
+                    preferred.Clear();
+                    bestCap = candidate.Cap;
+                }
+                if (Mathf.Approximately(candidate.Cap, bestCap))
+                {
+                    preferred.Add(candidate);
+                }
+            }
+            CourierOption chosen = Rng.Pick(preferred);
+            string vehicle = chosen.Vehicle;
+            Vector3 courierPosition = chosen.Position;
+            float chosenCap = chosen.Cap;
+            float chosenAccess = chosen.Access;
             float localCap = config.RouteCap["walk"];
             float cap = chosenCap;
             bool regional = !first && !localOnly && cap > localCap && Rng.GlobalRandf() < config.RegionalChance;
@@ -187,7 +243,6 @@ namespace DeliverySim
             }
             float distance = EstimateDistance(pickup.Position, destination.Position);
             float approach = EstimateDistance(courierPosition, pickup.Position);
-            int highestLevel = Math.Max(1, profile.Level);
             bool fragile = !first && !localOnly && highestLevel >= FragileRules.RequiredLevel(balance) && Rng.GlobalRandf() < Mathf.Clamp01(Cfg.F(balance, "fragile_chance", 0.25f));
             int expressLevel = Math.Max(1, Cfg.I(balance, "express_required_level", 3));
             bool express = !first && !localOnly && !fragile && highestLevel >= expressLevel && Rng.GlobalRandf() < 0.3f;
@@ -325,6 +380,11 @@ namespace DeliverySim
             public float BonusMultiplier = 1.5f;
             public int Delivered;
             public int BonusMoney;
+
+            public Snapshot Clone()
+            {
+                return (Snapshot)MemberwiseClone();
+            }
         }
 
         public sealed class OrderView

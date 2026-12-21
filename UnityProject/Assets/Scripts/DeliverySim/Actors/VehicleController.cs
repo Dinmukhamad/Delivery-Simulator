@@ -58,8 +58,23 @@ namespace DeliverySim
         float _visualPitch;
         float _visualBank;
 
+        // Сеть: транспорт другого игрока без физики, догоняет позу от Host.
+        public bool IsRemote { get; private set; }
+        public int OwnerPeerId;
+        public int Generation;
+        public int CombatHealth = AircraftCombat.MaxHealth;
+        Vector3 _targetPosition;
+        float _targetYaw = Mathf.PI;
+        bool _remoteGrounded = true;
+        bool _remoteSteeringInitialized;
+        WorldLabel _identityLabel;
+        string _identityName = "";
+        Transform _damageSmoke;
+        readonly List<Transform> _damageSmokePuffs = new List<Transform>();
+        float _damageSmokePhase;
+
         public bool IsAirplane { get { return Definition != null && Definition.IsAirplane; } }
-        public bool Grounded { get { return _grounded; } }
+        public bool Grounded { get { return IsRemote ? _remoteGrounded : _grounded; } }
         public Vector3 GameVelocity { get { return _velocity; } }
         public float Yaw { get { return _yaw; } }
         public Vector3 GamePosition { get { return GS.G(transform.position); } }
@@ -67,9 +82,15 @@ namespace DeliverySim
 
         public static VehicleController Create(VehicleDef definition, Vector3 gamePosition, float yaw, Appearance appearance)
         {
-            var go = new GameObject("Vehicle_" + definition.Id);
+            return Create(definition, gamePosition, yaw, appearance, false);
+        }
+
+        public static VehicleController Create(VehicleDef definition, Vector3 gamePosition, float yaw, Appearance appearance, bool remote)
+        {
+            var go = new GameObject((remote ? "RemoteVehicle_" : "Vehicle_") + definition.Id);
             go.layer = Layers.Vehicle;
             var vehicle = go.AddComponent<VehicleController>();
+            vehicle.IsRemote = remote;
             vehicle.Definition = definition;
             vehicle._box = go.AddComponent<BoxCollider>();
             vehicle._box.size = definition.CollisionSize;
@@ -82,6 +103,13 @@ namespace DeliverySim
                 default: vehicle.BuildBicycle(); break;
             }
             ModelKit.SetLayerRecursively(go, Layers.Vehicle);
+            if (remote)
+            {
+                // Чужой транспорт виден, но ни с чем не сталкивается — как в Godot-версии.
+                vehicle._box.enabled = false;
+            }
+            vehicle._identityLabel = WorldLabel.Create(go.transform, "", go.transform.position + Vector3.up * 1.9f, Quaternion.identity, 0.29f, Color.white, GS.Hex("182331"), true, 0f);
+            vehicle._identityLabel.gameObject.SetActive(false);
             vehicle.ResetAt(gamePosition, yaw);
             vehicle.SetOccupied(false);
             if (appearance != null)
@@ -103,11 +131,128 @@ namespace DeliverySim
             }
             ModelKit.SetVisible(_rider, value);
             ModelKit.SetVisible(_parcel, IsCarrying && Occupied);
+            UpdateIdentityLabel();
+        }
+
+        public void SetNetworkIdentity(string displayName)
+        {
+            _identityName = displayName ?? "";
+            if (_identityLabel != null)
+            {
+                _identityLabel.Text = _identityName;
+            }
+            UpdateIdentityLabel();
+        }
+
+        void UpdateIdentityLabel()
+        {
+            if (_identityLabel == null)
+            {
+                return;
+            }
+            bool show = Occupied && _identityName.Length > 0;
+            if (_identityLabel.gameObject.activeSelf != show)
+            {
+                _identityLabel.gameObject.SetActive(show);
+            }
+            float height;
+            if (IsAirplane)
+            {
+                height = Occupied ? 3.1f : 2.6f;
+            }
+            else if (Id == "car")
+            {
+                height = IsCarrying && Occupied ? 2.3f : 1.9f;
+            }
+            else
+            {
+                height = Occupied ? 2.48f : 1.65f;
+            }
+            _identityLabel.transform.localPosition = new Vector3(0f, height, 0f);
+        }
+
+        /// <summary>Здоровье самолёта меняют только снимки Host; дым — украшение (порт set_combat_health).</summary>
+        public void SetCombatHealth(int value)
+        {
+            CombatHealth = Mathf.Clamp(value, 0, AircraftCombat.MaxHealth);
+            if (_damageSmoke != null)
+            {
+                ModelKit.SetVisible(_damageSmoke, CombatHealth > 0 && CombatHealth <= 50);
+            }
+        }
+
+        public Dictionary<string, object> NetworkPose()
+        {
+            return new Dictionary<string, object>
+            {
+                { "position", NetCodec.Vec(GamePosition) }, { "yaw", (double)_yaw }, { "velocity", NetCodec.Vec(_velocity) }, { "grounded", Grounded },
+            };
+        }
+
+        /// <summary>Состояние транспорта от Host (только для чужого транспорта).</summary>
+        public void ApplyNetworkState(Dictionary<string, object> state)
+        {
+            if (!IsRemote)
+            {
+                return;
+            }
+            Vector3 value;
+            if (NetCodec.TryVec(Cfg.Get(state, "position"), out value))
+            {
+                _targetPosition = value;
+            }
+            object yaw = Cfg.Get(state, "yaw");
+            if (Cfg.IsNumber(yaw) && GS.Finite((float)Cfg.Num(yaw, 0)))
+            {
+                _targetYaw = (float)Cfg.Num(yaw, 0);
+            }
+            if (NetCodec.TryVec(Cfg.Get(state, "velocity"), out value))
+            {
+                _velocity = value;
+            }
+            if (Cfg.Get(state, "grounded") is bool)
+            {
+                _remoteGrounded = (bool)state["grounded"];
+            }
+            if (Cfg.Get(state, "occupied") is bool)
+            {
+                SetOccupied((bool)state["occupied"]);
+            }
+            if (Cfg.Get(state, "carrying") is bool)
+            {
+                SetCarrying((bool)state["carrying"]);
+            }
+        }
+
+        void UpdateRemote(float delta)
+        {
+            Vector3 current = GamePosition;
+            transform.position = GS.U(Vector3.Lerp(current, _targetPosition, 1f - Mathf.Exp(-18f * delta)));
+            float previousYaw = _yaw;
+            _yaw = GS.LerpAngle(_yaw, _targetYaw, 1f - Mathf.Exp(-14f * delta));
+            transform.rotation = GS.Yaw(_yaw);
+            if (IsAirplane && _remoteSteeringInitialized)
+            {
+                float turnDirection = Speed < -0.3f ? -1f : 1f;
+                _steering = Mathf.Clamp(-GS.AngleDifference(previousYaw, _yaw) / (delta * Definition.SteerRate * turnDirection), -1f, 1f);
+            }
+            else if (_remoteSteeringInitialized && Mathf.Abs(Speed) > 0.3f)
+            {
+                _steering = Mathf.Clamp(-GS.AngleDifference(previousYaw, _yaw) / (delta * Definition.SteerRate * GS.SignF(Speed)), -1f, 1f);
+            }
+            else
+            {
+                _steering = 0f;
+            }
+            _remoteSteeringInitialized = true;
+            Vector3 forward = new Vector3(-Mathf.Sin(_yaw), 0f, -Mathf.Cos(_yaw));
+            Speed = Vector3.Dot(_velocity, forward);
+            Animate(delta);
         }
 
         public void SetControlsEnabled(bool enabled)
         {
-            ControlsEnabled = enabled;
+            ControlsEnabled = enabled && !IsRemote;
             if (!enabled)
             {
                 Speed = 0f;
@@ -120,6 +265,7 @@ namespace DeliverySim
         {
             IsCarrying = carrying;
             ModelKit.SetVisible(_parcel, carrying && Occupied);
+            UpdateIdentityLabel();
         }
 
         public void ApplyAppearance(Appearance appearance)
@@ -171,6 +317,8 @@ namespace DeliverySim
             transform.SetPositionAndRotation(GS.U(gamePosition), GS.Yaw(_yaw));
             Speed = 0f;
             _velocity = Vector3.zero;
+            _targetPosition = gamePosition;
+            _targetYaw = _yaw;
             _flightLifted = IsAirplane && gamePosition.y > 0.65f;
             _grounded = !_flightLifted;
         }
@@ -182,7 +330,7 @@ namespace DeliverySim
             {
                 return true;
             }
-            return _grounded && GamePosition.y <= 0.65f && Mathf.Abs(_velocity.y) <= 0.75f;
+            return Grounded && GamePosition.y <= 0.65f && Mathf.Abs(_velocity.y) <= 0.75f;
         }
 
         // --- Физика ---------------------------------------------------------------------------
@@ -192,6 +340,11 @@ namespace DeliverySim
             float delta = Mathf.Min(Time.deltaTime, 0.05f);
             if (delta <= 0f)
             {
+                return;
+            }
+            if (IsRemote)
+            {
+                UpdateRemote(delta);
                 return;
             }
             if (!_spawnInitialized)
@@ -481,7 +634,7 @@ namespace DeliverySim
 
         void AnimateAirplane(float delta)
         {
-            bool airborne = Occupied && !_grounded;
+            bool airborne = Occupied && !Grounded;
             float pitch = airborne ? Mathf.Clamp(_velocity.y / Definition.AscendRate, -1f, 1f) * 0.12f : 0f;
             float bank = airborne ? -_steering * 0.23f : 0f;
             _visualPitch = GS.LerpAngle(_visualPitch, pitch, 1f - Mathf.Exp(-5f * delta));
@@ -493,6 +646,17 @@ namespace DeliverySim
                 _propellerSpeed = GS.MoveToward(_propellerSpeed, target, 70f * delta);
                 _propellerAngle = Mathf.Repeat(_propellerAngle + _propellerSpeed * delta, GS.TAU);
                 ModelKit.SetEuler(_propeller, new Vector3(0f, 0f, _propellerAngle));
+            }
+            if (_damageSmoke != null && _damageSmoke.gameObject.activeSelf)
+            {
+                _damageSmokePhase = Mathf.Repeat(_damageSmokePhase + delta * 0.8f, 1f);
+                for (int index = 0; index < _damageSmokePuffs.Count; index++)
+                {
+                    float phase = Mathf.Repeat(_damageSmokePhase + index / 3f, 1f);
+                    Transform puff = _damageSmokePuffs[index];
+                    ModelKit.SetPosition(puff, new Vector3(Mathf.Sin(phase * GS.TAU + index) * 0.22f, 1.45f + phase * 1.2f, -1.6f + phase * 1.7f));
+                    puff.localScale = Vector3.one * 0.34f * (0.35f + Mathf.Sin(phase * Mathf.PI) * 1.5f);
+                }
             }
         }
 
@@ -811,6 +975,13 @@ namespace DeliverySim
                 ModelKit.PlaceTube(_lowerLegs[index], new Vector3(side * 0.22f, 0.98f, -0.10f), new Vector3(side * 0.23f, 0.77f, -0.35f));
                 ModelKit.SetPosition(_feet[index], new Vector3(side * 0.23f, 0.75f, -0.41f));
             }
+            _damageSmoke = ModelKit.Node(v, "AircraftDamageSmoke", Vector3.zero);
+            Material smoke = M("4b505b");
+            for (int index = 0; index < 3; index++)
+            {
+                _damageSmokePuffs.Add(ModelKit.Ellipsoid(_damageSmoke, "DamageSmokePuff", new Vector3(0.34f, 0.34f, 0.34f), Vector3.zero, smoke));
+            }
+            SetCombatHealth(CombatHealth);
         }
 
         void BuildBicycle()

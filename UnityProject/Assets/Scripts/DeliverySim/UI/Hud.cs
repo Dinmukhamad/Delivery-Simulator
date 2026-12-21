@@ -7,7 +7,7 @@ namespace DeliverySim
     /// Интерфейс игры на IMGUI — порт hud.gd: главное меню, игровой HUD с мини-картой, доска заказов,
     /// карта города, гараж, стиль курьера, чит-коды, настройки, пауза, итоги смены и всплывающие сообщения.
     /// </summary>
-    public sealed class Hud : MonoBehaviour
+    public sealed partial class Hud : MonoBehaviour
     {
         static readonly string[] VehicleTypes = { "bicycle", "scooter", "car", "airplane" };
         static readonly Dictionary<string, string> VehicleDescriptions = new Dictionary<string, string>
@@ -40,6 +40,11 @@ namespace DeliverySim
         bool _focusCheat;
         GameSettings _settingsDraft = new GameSettings();
         int _settingsTab;
+        float _toastTop = 105f;
+        CosmeticPreview _preview;
+        Appearance _candidate = new Appearance();
+        Appearance _confirmedAppearance;
+        string _previewVehicle = "bicycle";
 
         public void SetMapLayout(MapLayout layout)
         {
@@ -62,7 +67,7 @@ namespace DeliverySim
 
         bool BlockingOverlay
         {
-            get { return Game.Modal.Length > 0 || Game.State == "paused" || Game.State == "results" || Game.State == "menu"; }
+            get { return Game.Modal.Length > 0 || Game.State != "playing"; }
         }
 
         public void Notify(string message)
@@ -133,6 +138,12 @@ namespace DeliverySim
         {
             _nameDraft = Game.Profile.PlayerName;
             _customizationNotice = "";
+            _confirmedAppearance = null;
+            _candidate = CosmeticCatalog.Normalize(Game.Profile.Appearance);
+            if (_preview != null)
+            {
+                _preview.ShowBack(_cosmeticCategory == "backpack");
+            }
         }
 
         public void ReloadSettingsDraft()
@@ -160,6 +171,14 @@ namespace DeliverySim
             if (state == "menu" && modal.Length == 0)
             {
                 DrawMenu();
+            }
+            if ((state == "network_menu" || state == "connecting") && modal.Length == 0)
+            {
+                DrawLanMenu();
+            }
+            if (state == "lobby" && modal.Length == 0)
+            {
+                DrawLobby();
             }
             if (state == "paused" && modal.Length == 0)
             {
@@ -226,8 +245,13 @@ namespace DeliverySim
             {
                 Game.PlaySolo();
             }
-            y += 54f;
-            if (UiKit.Button(new Rect(x, y, width, 38f), "Профиль, ник, стиль", true))
+            y += 52f;
+            if (UiKit.Button(new Rect(x, y, (width - 8f) * 0.5f, 38f), "Мультиплеер / LAN", true))
+            {
+                _lanFieldsLoaded = false;
+                Game.OpenLanMenu();
+            }
+            if (UiKit.Button(new Rect(x + (width + 8f) * 0.5f, y, (width - 8f) * 0.5f, 38f), "Профиль, ник, стиль", true))
             {
                 Game.OpenCustomization();
             }
@@ -245,7 +269,14 @@ namespace DeliverySim
             {
                 Game.QuitGame();
             }
-            UiKit.Label(new Rect(x, left.yMax - 30f, width, 20f), "Прогресс сохраняется автоматически.", 12, UiKit.Muted);
+            if (Game.MenuNotice.Length > 0)
+            {
+                UiKit.Label(new Rect(x, left.yMax - 48f, width, 40f), Game.MenuNotice, 12, UiKit.Danger, TextAnchor.LowerLeft, true, true);
+            }
+            else
+            {
+                UiKit.Label(new Rect(x, left.yMax - 30f, width, 20f), "Прогресс сохраняется автоматически.", 12, UiKit.Muted);
+            }
 
             Rect right = new Rect(left.xMax + 24f, frame.y, frame.width - left.width - 24f, frame.height);
             UiKit.Shadowed(right, UiKit.Cream);
@@ -304,6 +335,7 @@ namespace DeliverySim
             {
                 DrawQuality(new Rect(order.x + 18f, qy, 304f, 48f), m);
             }
+            DrawAirCombat(order.yMax + 10f);
 
             // Финансы и уровень, справа сверху.
             Rect finance = new Rect(UiKit.Width - 260f, 24f, 236f, 132f);
@@ -326,8 +358,9 @@ namespace DeliverySim
             Rect clock = new Rect((UiKit.Width - 128f) * 0.5f, 24f, 128f, 55f);
             UiKit.Shadowed(clock, UiKit.Cream);
             Color timerColor = Game.ShiftRemaining >= 0f && Game.ShiftRemaining < 60f ? GS.Darkened(UiKit.Gold, 0.3f) : UiKit.Ink;
-            UiKit.Label(clock, GS.Time(Game.ShiftRemaining), 26, timerColor, TextAnchor.MiddleCenter, false, true);
-            DrawEventBanner(m.DistrictEvent);
+            UiKit.Label(clock, Game.ShiftRemaining < 0f ? "∞" : GS.Time(Game.ShiftRemaining), 26, timerColor, TextAnchor.MiddleCenter, false, true);
+            float bannerTop = 92f + DrawTeamPanel(92f);
+            _toastTop = bannerTop + 13f + DrawEventBanner(m.DistrictEvent, bannerTop);
 
             // Подсказка действия и строка клавиш.
             if (m.Interaction.Length > 0)
@@ -340,6 +373,7 @@ namespace DeliverySim
             if (m.AimVisible && Game.State == "playing" && Game.Modal.Length == 0)
             {
                 DrawCrosshair(m);
+                DrawHitFeedback(m);
             }
         }
 
@@ -404,19 +438,19 @@ namespace DeliverySim
             return GS.Finite(multiplier) ? Mathf.Max(0, GS.RoundI((multiplier - 1f) * 100f)) : 0;
         }
 
-        void DrawEventBanner(DistrictEventRules.Snapshot e)
+        float DrawEventBanner(DistrictEventRules.Snapshot e, float top)
         {
             if (e == null)
             {
-                return;
+                return 0f;
             }
             bool active = e.Phase == "active";
             bool waiting = (e.Phase == "waiting" || e.Phase == "cooldown") && e.StartsIn > 0f;
             if (!active && !waiting)
             {
-                return;
+                return 0f;
             }
-            Rect banner = new Rect((UiKit.Width - 300f) * 0.5f, 92f, 300f, active ? 68f : 50f);
+            Rect banner = new Rect((UiKit.Width - 300f) * 0.5f, top, 300f, active ? 68f : 50f);
             UiKit.Shadowed(banner, UiKit.EventPaper);
             string title = active ? string.Format("{0} · {1}", e.Name, GS.Time(e.Remaining)) : "Событие через " + GS.Time(e.StartsIn);
             string detail = active ? e.DistrictName : string.Format("{0} · {1}", e.Name, e.DistrictName);
@@ -426,6 +460,7 @@ namespace DeliverySim
             {
                 UiKit.Label(new Rect(banner.x + 14f, banner.y + 45f, banner.width - 28f, 16f), string.Format("+{0}% за доставку вовремя · Tab", EventPercent(e.BonusMultiplier)), 12, UiKit.Teal, TextAnchor.UpperCenter, false);
             }
+            return banner.height + 10f;
         }
 
         void DrawCrosshair(HudModel m)
@@ -449,7 +484,7 @@ namespace DeliverySim
         {
             float width = 550f;
             float height = Mathf.Max(54f, UiKit.TextHeight(_toast, 15, width - 40f, true) + 22f);
-            Rect toast = new Rect((UiKit.Width - width) * 0.5f, 105f + (Game.Model.DistrictEvent != null && (Game.Model.DistrictEvent.Phase == "active" || Game.Model.DistrictEvent.StartsIn > 0f) ? 72f : 0f), width, height);
+            Rect toast = new Rect((UiKit.Width - width) * 0.5f, _toastTop, width, height);
             UiKit.Shadowed(toast, UiKit.Ink);
             UiKit.Label(new Rect(toast.x + 20f, toast.y, width - 40f, height), _toast, 15, UiKit.Cream, TextAnchor.MiddleCenter, true, true);
         }
@@ -490,6 +525,7 @@ namespace DeliverySim
                 UiKit.Label(new Rect(x + 14f, y + 6f, width - 28f, 40f), text, 13, UiKit.EventOrange);
                 y += 56f;
             }
+            y += DrawHandoffPanel(x, y, width);
             float bottom = panel.yMax - (hasActive ? 70f : 24f);
             if (hasActive && UiKit.Button(new Rect(x, panel.yMax - 58f, 300f, 38f), "Отказаться от активного заказа", true))
             {
@@ -719,14 +755,19 @@ namespace DeliverySim
 
         void DrawVehicleIllustration(Rect rect, string type)
         {
+            DrawVehicleIllustration(rect, type, Game.Profile.Appearance.VehiclePaint);
+        }
+
+        void DrawVehicleIllustration(Rect rect, string type, string paintId)
+        {
             if (!Painter.Begin(rect))
             {
                 return;
             }
-            Dictionary<string, string> palette = CosmeticCatalog.PaintPalette(Game.Profile.Appearance.VehiclePaint);
+            Dictionary<string, string> palette = CosmeticCatalog.PaintPalette(paintId);
             string html;
             Color paint = Color.clear;
-            if (Game.Profile.Appearance.VehiclePaint != "factory" && palette.TryGetValue("paint", out html))
+            if (paintId != "factory" && palette.TryGetValue("paint", out html))
             {
                 GS.TryHex(html, out paint);
             }
@@ -802,9 +843,10 @@ namespace DeliverySim
         void DrawCustomization()
         {
             UiKit.Dim();
-            Rect panel = UiKit.Centered(1000f, 640f);
+            Rect panel = UiKit.Centered(1080f, 660f);
             UiKit.Shadowed(panel, UiKit.Cream);
             Profile p = Game.Profile;
+            SyncCandidate(p);
             float x = panel.x + 30f;
             float width = panel.width - 60f;
             UiKit.Label(new Rect(x, panel.y + 22f, 500f, 34f), "Профиль / стиль", 28, UiKit.Ink, TextAnchor.UpperLeft, false, true);
@@ -820,24 +862,84 @@ namespace DeliverySim
             {
                 Game.RenameCourier(_nameDraft);
             }
+
+            // Примерка слева: 3D-курьер или рисунок транспорта для окраски.
+            Rect preview = new Rect(x, panel.y + 150f, 240f, panel.yMax - panel.y - 150f - 64f);
+            UiKit.Panel(preview, UiKit.Paper, true);
+            CosmeticItem candidateItem = CosmeticCatalog.GetItem(_cosmeticCategory, _candidate.Get(_cosmeticCategory));
+            UiKit.Label(new Rect(preview.x + 12f, preview.y + 10f, preview.width - 24f, 40f), candidateItem != null ? candidateItem.Name : "Стиль курьера", 17, UiKit.Ink, TextAnchor.UpperLeft, true, true);
+            bool paint = _cosmeticCategory == "vehicle_paint";
+            Rect view = new Rect(preview.x + 10f, preview.y + 52f, preview.width - 20f, preview.height - 52f - 130f);
+            if (paint)
+            {
+                DrawVehicleIllustration(view, _previewVehicle, _candidate.VehiclePaint);
+                string[] types = { "bicycle", "scooter", "car", "airplane" };
+                string[] shortNames = { "Вело", "Скутер", "Авто", "Самолёт" };
+                float bw = (view.width - 4f) * 0.5f;
+                for (int index = 0; index < types.Length; index++)
+                {
+                    Rect button = new Rect(view.x + (index % 2) * (bw + 4f), view.yMax + 8f + (index / 2) * 36f, bw, 32f);
+                    if (UiKit.Button(button, shortNames[index], types[index] != _previewVehicle, true, 12))
+                    {
+                        _previewVehicle = types[index];
+                    }
+                }
+            }
+            else
+            {
+                if (_preview == null)
+                {
+                    _preview = CosmeticPreview.Create();
+                }
+                _preview.Request(_candidate);
+                float aspect = (float)_preview.Texture.width / _preview.Texture.height;
+                float drawWidth = Mathf.Min(view.width, view.height * aspect);
+                float drawHeight = drawWidth / aspect;
+                Rect image = new Rect(view.x + (view.width - drawWidth) * 0.5f, view.y + (view.height - drawHeight) * 0.5f, drawWidth, drawHeight);
+                GUI.DrawTexture(image, _preview.Texture, ScaleMode.ScaleToFit, false);
+                float half = (view.width - 6f) * 0.5f;
+                if (UiKit.Button(new Rect(view.x, view.yMax + 8f, half, 32f), "↶", true, true, 16))
+                {
+                    _preview.RotateModel(-Mathf.PI * 0.25f);
+                }
+                if (UiKit.Button(new Rect(view.x + half + 6f, view.yMax + 8f, half, 32f), "↷", true, true, 16))
+                {
+                    _preview.RotateModel(Mathf.PI * 0.25f);
+                }
+            }
+            bool draft = _candidate.Key != CosmeticCatalog.Normalize(p.Appearance).Key;
+            string hint = paint ? "Один цвет для всего транспорта. Транспорт покупается отдельно." : (draft ? "Примерка · ещё не выбрано" : "Ваш выбранный стиль");
+            UiKit.Label(new Rect(preview.x + 12f, preview.yMax - 50f, preview.width - 24f, 44f), hint, 12, UiKit.Muted);
+
+            // Вкладки и карточки справа.
+            float rx = preview.xMax + 20f;
+            float rw = panel.xMax - 30f - rx;
             float tabY = panel.y + 150f;
+            float tabWidth = (rw - 16f) / 3f;
             for (int index = 0; index < CosmeticCategories.Length; index++)
             {
                 string category = CosmeticCategories[index];
-                if (UiKit.Button(new Rect(x + index * 190f, tabY, 180f, 36f), CosmeticCatalog.CategoryName(category), category != _cosmeticCategory, true, 15))
+                if (UiKit.Button(new Rect(rx + index * (tabWidth + 8f), tabY, tabWidth, 36f), CosmeticCatalog.CategoryName(category), category != _cosmeticCategory, true, 15))
                 {
-                    _cosmeticCategory = category;
+                    if (category != _cosmeticCategory)
+                    {
+                        _cosmeticCategory = category;
+                        if (_preview != null)
+                        {
+                            _preview.ShowBack(category == "backpack");
+                        }
+                    }
                 }
             }
-            UiKit.Label(new Rect(x, tabY + 44f, width, 20f), "Изменения сразу видны на курьере. Покупка или выбор — отдельной кнопкой.", 13, UiKit.Muted);
+            UiKit.Label(new Rect(rx, tabY + 44f, rw, 20f), "Нажмите название, чтобы примерить. Покупка или выбор — отдельной кнопкой.", 13, UiKit.Muted);
             List<CosmeticItem> items = CosmeticCatalog.GetItems(_cosmeticCategory);
-            Rect view = new Rect(x, tabY + 72f, width, panel.yMax - tabY - 72f - 60f);
-            const float cardWidth = 216f;
-            const float cardHeight = 112f;
-            int columns = Mathf.Max(1, (int)((view.width - 18f + 12f) / (cardWidth + 12f)));
+            Rect list = new Rect(rx, tabY + 72f, rw, panel.yMax - tabY - 72f - 64f);
+            const float cardHeight = 124f;
+            int columns = Mathf.Max(1, (int)((list.width - 18f + 12f) / (200f + 12f)));
+            float cardWidth = (list.width - 18f - (columns - 1) * 12f) / columns;
             int rows = (items.Count + columns - 1) / columns;
-            Rect content = new Rect(0f, 0f, view.width - 18f, rows * (cardHeight + 12f));
-            _cosmeticScroll = GUI.BeginScrollView(view, _cosmeticScroll, content, false, false);
+            Rect content = new Rect(0f, 0f, list.width - 18f, rows * (cardHeight + 12f));
+            _cosmeticScroll = GUI.BeginScrollView(list, _cosmeticScroll, content, false, false);
             for (int index = 0; index < items.Count; index++)
             {
                 Rect card = new Rect((index % columns) * (cardWidth + 12f), (index / columns) * (cardHeight + 12f), cardWidth, cardHeight);
@@ -846,40 +948,56 @@ namespace DeliverySim
             GUI.EndScrollView();
             if (_customizationNotice.Length > 0)
             {
-                UiKit.Label(new Rect(x, panel.yMax - 46f, width, 24f), _customizationNotice, 14, _customizationError ? UiKit.Danger : UiKit.Teal, TextAnchor.MiddleLeft, false, true);
+                UiKit.Label(new Rect(x, panel.yMax - 48f, width, 24f), _customizationNotice, 14, _customizationError ? UiKit.Danger : UiKit.Teal, TextAnchor.MiddleLeft, false, true);
             }
+        }
+
+        /// <summary>Подтверждённый выбор заменяет примерку только в своей категории (как в hud.gd).</summary>
+        void SyncCandidate(Profile p)
+        {
+            Appearance appearance = CosmeticCatalog.Normalize(p.Appearance);
+            foreach (string category in CosmeticCategories)
+            {
+                if (_confirmedAppearance == null || _confirmedAppearance.Get(category) != appearance.Get(category))
+                {
+                    _candidate.Set(category, appearance.Get(category));
+                }
+            }
+            _confirmedAppearance = appearance;
         }
 
         void DrawCosmeticCard(Rect card, CosmeticItem item, Profile p)
         {
             bool owned = CosmeticCatalog.Owns(p, item.Category, item.Id);
-            bool selected = p.Appearance.Get(item.Category) == item.Id;
+            bool selected = CosmeticCatalog.Normalize(p.Appearance).Get(item.Category) == item.Id;
+            bool candidate = _candidate.Get(item.Category) == item.Id;
             UiKit.Panel(card, selected ? GS.Hex("e0ece0") : UiKit.Paper, true);
-            if (selected)
+            if (selected || candidate)
             {
-                UiKit.Outline(card, UiKit.Teal, 2f, true);
+                UiKit.Outline(card, selected ? UiKit.Teal : UiKit.Gold, 2f, true);
+            }
+            if (UiKit.Button(new Rect(card.x + 8f, card.y + 8f, card.width - 16f, 30f), item.Name, true, true, 14))
+            {
+                _candidate.Set(item.Category, item.Id);
             }
             int swatch = 0;
             foreach (KeyValuePair<string, string> entry in item.Palette)
             {
                 Color color;
-                if (swatch < 4 && GS.TryHex(entry.Value, out color))
+                if (swatch < 3 && GS.TryHex(entry.Value, out color))
                 {
-                    UiKit.Panel(new Rect(card.x + 12f + swatch * 22f, card.y + 12f, 18f, 18f), color, true);
+                    UiKit.Panel(new Rect(card.x + 12f + swatch * 22f, card.y + 44f, 18f, 18f), color, true);
                     swatch++;
                 }
             }
-            UiKit.Label(new Rect(card.x + 12f, card.y + 36f, card.width - 24f, 20f), item.Name, 14, UiKit.Ink, TextAnchor.UpperLeft, false, true);
-            string status = selected ? "Выбрано" : (owned ? "Куплено" : (item.Price > 0 ? GS.Amount(item.Price) + " ₸" : "Бесплатно"));
-            UiKit.Label(new Rect(card.x + 12f, card.y + 56f, card.width - 24f, 18f), status, 12, selected ? UiKit.Teal : UiKit.Muted);
-            if (selected)
+            int price = Mathf.Max(0, item.Price);
+            string status = selected && price == 0 ? "Выбрано · бесплатно" : (selected ? "Выбрано · куплено" : (price == 0 ? "Бесплатно · доступно" : (owned ? "Куплено · доступно" : "Стоимость: " + GS.Amount(price) + " ₸")));
+            UiKit.Label(new Rect(card.x + 12f, card.y + 66f, card.width - 24f, 18f), status, 12, selected ? UiKit.Teal : UiKit.Muted);
+            string label = selected ? "Выбрано" : (owned ? "Выбрать" : "Купить · " + GS.Amount(price) + " ₸");
+            bool enabled = !selected && (owned || p.Money >= price);
+            if (UiKit.Button(new Rect(card.x + 8f, card.yMax - 38f, card.width - 16f, 30f), label, owned, enabled, 13))
             {
-                return;
-            }
-            string label = owned || item.Price <= 0 ? "Выбрать" : "Купить · " + GS.Amount(item.Price) + " ₸";
-            if (UiKit.Button(new Rect(card.x + 12f, card.yMax - 40f, card.width - 24f, 30f), label, owned, true, 13))
-            {
-                Game.CosmeticAction(item.Category, item.Id, !owned && item.Price > 0);
+                Game.CosmeticAction(item.Category, item.Id, !owned);
             }
         }
 
@@ -1065,7 +1183,7 @@ namespace DeliverySim
             float x = panel.x + 36f;
             float width = panel.width - 72f;
             UiKit.Label(new Rect(x, panel.y + 26f, width, 40f), "ПАУЗА", 32, UiKit.Ink, TextAnchor.UpperLeft, false, true);
-            UiKit.Label(new Rect(x, panel.y + 68f, width, 20f), "Можно перевести дух.", 15, UiKit.Muted);
+            UiKit.Label(new Rect(x, panel.y + 68f, width, 20f), Game.LanActive ? "В LAN время смены продолжается." : "Можно перевести дух.", 15, UiKit.Muted);
             UiKit.Panel(new Rect(x, panel.y + 98f, width, 130f), UiKit.Paper, true);
             UiKit.Label(new Rect(x + 14f, panel.y + 108f, width - 28f, 116f), ProfileLine(), 13, UiKit.Ink);
             float y = panel.y + 244f;
@@ -1083,12 +1201,13 @@ namespace DeliverySim
                 Game.OpenCheats();
             }
             y += 46f;
-            if (UiKit.Button(new Rect(x, y, width, 38f), "Начать новую смену", true))
+            string restart = Game.LanActive ? (Game.LanHost ? "В лобби" : "Ожидаем Host") : "Начать новую смену";
+            if (UiKit.Button(new Rect(x, y, width, 38f), restart, true, !Game.LanActive || Game.LanHost))
             {
                 Game.BeginShift();
             }
             y += 46f;
-            if (UiKit.Button(new Rect(x, y, width, 38f), "Главное меню", true))
+            if (UiKit.Button(new Rect(x, y, width, 38f), Game.LanActive ? "Покинуть комнату" : "Главное меню", true))
             {
                 Game.ReturnToMainMenu();
             }
@@ -1097,7 +1216,7 @@ namespace DeliverySim
             {
                 Game.QuitGame();
             }
-            UiKit.Label(new Rect(x, panel.yMax - 30f, width, 20f), "Карьерный прогресс уже сохранён.", 12, UiKit.Muted);
+            UiKit.Label(new Rect(x, panel.yMax - 30f, width, 20f), Game.LanActive ? "В LAN время смены продолжается. Карьерный прогресс сохранён." : "Карьерный прогресс уже сохранён.", 12, UiKit.Muted);
         }
 
         void DrawResults()
@@ -1109,12 +1228,20 @@ namespace DeliverySim
             {
                 numbers += string.Format("\nОбеденный час   {0} доставок · +{1} ₸", stats.EventDeliveries, GS.Amount(stats.EventBonusMoney));
             }
+            if (stats.AirKills > 0 || stats.AirLosses > 0)
+            {
+                numbers += string.Format("\nВоздушный бой   {0} сбито · {1} потерь", stats.AirKills, stats.AirLosses);
+            }
             if (stats.ExpansionLines.Count > 0)
             {
                 numbers += "\n\n" + string.Join("\n", stats.ExpansionLines.ToArray());
             }
             float numbersHeight = UiKit.TextHeight(numbers, 17, 480f);
-            Rect panel = UiKit.Centered(560f, 300f + numbersHeight);
+            string teamText = TeamResultsText();
+            float teamHeight = teamText.Length > 0 ? UiKit.TextHeight(teamText, 13, 452f) + 24f : 0f;
+            float boardHeight = Game.LanActive ? LeaderboardHeight() : 0f;
+            float extra = (teamHeight > 0f ? teamHeight + 10f : 0f) + (boardHeight > 0f ? boardHeight + 10f : 0f) + (Game.LanActive && !Game.LanHost ? 24f : 0f);
+            Rect panel = UiKit.Centered(560f, 300f + numbersHeight + extra);
             UiKit.Shadowed(panel, UiKit.Cream);
             float x = panel.x + 40f;
             float width = panel.width - 80f;
@@ -1125,12 +1252,29 @@ namespace DeliverySim
             float y = panel.y + 130f + numbersHeight;
             UiKit.Label(new Rect(x, y, width, 20f), "Награды добавлены в ваш профиль.", 13, UiKit.Muted);
             y += 30f;
-            if (UiKit.Button(new Rect(x, y, width, 44f), "Следующая смена  →"))
+            if (teamHeight > 0f)
+            {
+                UiKit.Panel(new Rect(x, y, width, teamHeight), UiKit.Paper, true);
+                UiKit.Label(new Rect(x + 14f, y + 12f, width - 28f, teamHeight - 16f), teamText, 13, UiKit.Ink);
+                y += teamHeight + 10f;
+            }
+            if (boardHeight > 0f)
+            {
+                DrawLeaderboard(new Rect(x, y, width, boardHeight));
+                y += boardHeight + 10f;
+            }
+            if (Game.LanActive && !Game.LanHost)
+            {
+                UiKit.Label(new Rect(x, y, width, 20f), "Host вернёт всех в лобби для следующей смены.", 13, UiKit.Muted);
+                y += 24f;
+            }
+            string next = Game.LanActive ? (Game.LanHost ? "В лобби" : "Ожидаем Host") : "Следующая смена  →";
+            if (UiKit.Button(new Rect(x, y, width, 44f), next, false, !Game.LanActive || Game.LanHost))
             {
                 Game.BeginShift();
             }
             y += 52f;
-            if (UiKit.Button(new Rect(x, y, (width - 8f) * 0.5f, 38f), "Главное меню", true))
+            if (UiKit.Button(new Rect(x, y, (width - 8f) * 0.5f, 38f), Game.LanActive ? "Покинуть комнату" : "Главное меню", true))
             {
                 Game.ReturnToMainMenu();
             }

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace DeliverySim
@@ -65,6 +66,13 @@ namespace DeliverySim
         public bool HasExpansionAnchor;
         public Vector3 ExpansionAnchor;
 
+        // Сетевая смена (LAN): владелец и время на стороне Host
+        public int OwnerId;
+        public long AcceptedMsec;
+        public long PickupMsec;
+        public long DeadlineMsec;
+        public List<long[]> HandoffHistory = new List<long[]>();
+
         public bool IsEventOrder { get { return !string.IsNullOrEmpty(EventId); } }
         public bool IsFragile { get { return Type == "fragile"; } }
         public bool IsExpress { get { return Type == "express"; } }
@@ -73,6 +81,7 @@ namespace DeliverySim
         public Order Clone()
         {
             var copy = (Order)MemberwiseClone();
+            copy.HandoffHistory = new List<long[]>(HandoffHistory);
             return copy;
         }
     }
